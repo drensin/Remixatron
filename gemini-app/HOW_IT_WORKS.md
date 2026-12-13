@@ -13,24 +13,7 @@ Signal-processing math is great at question 1 and mediocre at question 2. Large 
 
 Remixatron V4 splits the work right down that line. A compiled Rust server runs a local neural network (**BeatThis**) to lock onto every beat and bar line, then hands that exact bar table plus a compact listening copy of the song to **Gemini** to label the musical sections. Every connected browser then runs a fast local audio check, builds the jump graph, plays sample-accurate crossfades with Web Audio, and draws the circular visualizer.
 
-```text
-Audio Input (Upload, Music Folder, or yt-dlp URL)
-                     |
-                     v
-   [Rust Server - One-Time Heavy Analysis]
-   1. Decode (Symphonia) & resample to 22,050 Hz mono
-   2. Mel spectrogram + BeatThis ONNX -> beats & bars
-   3. Unify tempo octave flips & clean Beat-3 artifacts
-   4. Gemini maps musical sections onto BeatThis bars
-   5. Save analysis.json & cover art by audio SHA-256
-                     |
-                     v
-   [Browser Client - Fast Per-Listener Playback]
-   6. Decode audio & extract per-beat chroma + timbre
-   7. Snap minor Gemini bar drifts acoustically
-   8. Build guarded jump graph (Rules A through E)
-   9. Schedule crossfades (Web Audio) & render ring
-```
+![Remixatron V4 architecture pipeline](docs/images/architecture-pipeline.jpg)
 
 Because heavy analysis runs once on the server and playback runs inside each browser, one small server on a home computer can serve laptops, phones, and TVs at the same time with almost no CPU load during playback.
 
