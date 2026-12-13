@@ -85,31 +85,68 @@ const MAX_SUBPROCESS_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum grace window waiting for stdout/stderr EOF after child exit.
 const PIPE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Returns candidate executable filenames for `name` on the current platform
+/// (appending `.exe`, `.cmd`, and `.bat` on Windows when no extension is given).
+fn binary_candidates(name: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        if Path::new(name).extension().is_some() {
+            vec![name.to_string()]
+        } else {
+            vec![
+                format!("{name}.exe"),
+                format!("{name}.cmd"),
+                format!("{name}.bat"),
+                name.to_string(),
+            ]
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        vec![name.to_string()]
+    }
+}
+
+/// Checks `dir` for the first matching executable candidate in `candidates`.
+fn find_in_dir(dir: &Path, candidates: &[String]) -> Option<PathBuf> {
+    for candidate_name in candidates {
+        let candidate = dir.join(candidate_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Locates an external binary, preferring user-installed tools in
 /// `~/.local/bin` first (so fresh user installs override stale OS packages like
 /// distro `/usr/bin/yt-dlp`), then walking `PATH`, and finally falling back to
-/// Homebrew and standard system directories.
+/// Homebrew and standard system directories on Unix.
 pub fn find_binary(name: &str) -> Option<PathBuf> {
-    if let Ok(home) = std::env::var("HOME") {
-        let user_local = PathBuf::from(&home).join(".local/bin").join(name);
-        if user_local.is_file() {
-            return Some(user_local);
+    let candidates = binary_candidates(name);
+
+    let home_dir = std::env::var("HOME")
+        .ok()
+        .or_else(|| std::env::var("USERPROFILE").ok());
+    if let Some(home) = home_dir {
+        let user_local = PathBuf::from(&home).join(".local").join("bin");
+        if let Some(found) = find_in_dir(&user_local, &candidates) {
+            return Some(found);
         }
     }
 
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Some(found) = find_in_dir(&dir, &candidates) {
+                return Some(found);
             }
         }
     }
 
+    #[cfg(unix)]
     for dir in ["/usr/local/bin", "/opt/homebrew/bin", "/usr/bin", "/bin"] {
-        let candidate = PathBuf::from(dir).join(name);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(found) = find_in_dir(Path::new(dir), &candidates) {
+            return Some(found);
         }
     }
     None

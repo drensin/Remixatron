@@ -49,12 +49,13 @@ struct LibraryEntry {
     full_path: PathBuf,
 }
 
-/// Immutable snapshot of indexed tracks and scanned directory timestamps.
+/// Immutable snapshot of indexed tracks and scanned directory fingerprints
+/// `(path, mtime, direct_entry_count)`.
 #[derive(Debug, Default)]
 struct LibraryIndex {
     tracks: Vec<LibraryTrackInfo>,
     by_id: HashMap<String, LibraryEntry>,
-    dir_mtimes: Vec<(PathBuf, Option<SystemTime>)>,
+    dir_fingerprints: Vec<(PathBuf, Option<SystemTime>, usize)>,
 }
 
 /// Live-updating read-only index of audio files under `--music-dir`.
@@ -119,8 +120,9 @@ impl MusicLibrary {
     }
 
     /// Fast change check that inspects tracked directory modification times and
-    /// triggers a full rescan only when any watched directory changed (or when
-    /// a watched directory disappeared).
+    /// entry counts, triggering a full rescan only when any watched directory
+    /// changed or disappeared. Checking entry count alongside `mtime` guarantees
+    /// immediate detection on Windows NTFS even inside the same 15.6 ms tick.
     pub fn refresh_if_changed(&self) -> bool {
         if self.canonical_root.is_none() {
             return false;
@@ -129,15 +131,25 @@ impl MusicLibrary {
             let Ok(guard) = self.index.read() else {
                 return false;
             };
-            if guard.dir_mtimes.is_empty() {
+            if guard.dir_fingerprints.is_empty() {
                 true
             } else {
-                guard.dir_mtimes.iter().any(|(dir, prev_mtime)| {
-                    let cur_mtime = fs::symlink_metadata(dir)
-                        .ok()
-                        .and_then(|m| m.modified().ok());
-                    cur_mtime != *prev_mtime
-                })
+                guard
+                    .dir_fingerprints
+                    .iter()
+                    .any(|(dir, prev_mtime, prev_count)| {
+                        let cur_mtime = fs::symlink_metadata(dir)
+                            .ok()
+                            .and_then(|m| m.modified().ok());
+                        if cur_mtime != *prev_mtime {
+                            return true;
+                        }
+                        let cur_count = fs::read_dir(dir)
+                            .ok()
+                            .map(|rd| rd.count())
+                            .unwrap_or(usize::MAX);
+                        cur_count != *prev_count
+                    })
             }
         };
         if !needs_rescan {
@@ -222,13 +234,13 @@ impl MusicLibrary {
 /// Builds a fresh `LibraryIndex` by walking `canonical_root` without symlinks.
 fn scan_root_index(canonical_root: &Path) -> LibraryIndex {
     let mut entries = Vec::new();
-    let mut dir_mtimes = Vec::new();
+    let mut dir_fingerprints = Vec::new();
     walk_dir_no_symlinks(
         canonical_root,
         canonical_root,
         0,
         &mut entries,
-        &mut dir_mtimes,
+        &mut dir_fingerprints,
     );
 
     entries.sort_by(|a, b| {
@@ -257,18 +269,18 @@ fn scan_root_index(canonical_root: &Path) -> LibraryIndex {
     LibraryIndex {
         tracks,
         by_id,
-        dir_mtimes,
+        dir_fingerprints,
     }
 }
 
 /// Walks `dir` recursively without following symlinks, collecting audio files
-/// and recording each visited directory's modification timestamp.
+/// and recording each visited directory's modification timestamp and child count.
 fn walk_dir_no_symlinks(
     root: &Path,
     dir: &Path,
     depth: usize,
     out: &mut Vec<LibraryEntry>,
-    dir_mtimes: &mut Vec<(PathBuf, Option<SystemTime>)>,
+    dir_fingerprints: &mut Vec<(PathBuf, Option<SystemTime>, usize)>,
 ) {
     if depth > MAX_SCAN_DEPTH || out.len() >= MAX_LIBRARY_ENTRIES {
         return;
@@ -276,12 +288,15 @@ fn walk_dir_no_symlinks(
     let dir_mtime = fs::symlink_metadata(dir)
         .ok()
         .and_then(|m| m.modified().ok());
-    dir_mtimes.push((dir.to_path_buf(), dir_mtime));
 
     let Ok(read_dir) = fs::read_dir(dir) else {
+        dir_fingerprints.push((dir.to_path_buf(), dir_mtime, 0));
         return;
     };
-    for entry in read_dir.flatten() {
+    let dir_entries: Vec<_> = read_dir.flatten().collect();
+    dir_fingerprints.push((dir.to_path_buf(), dir_mtime, dir_entries.len()));
+
+    for entry in dir_entries {
         if out.len() >= MAX_LIBRARY_ENTRIES {
             break;
         }
@@ -295,7 +310,7 @@ fn walk_dir_no_symlinks(
             continue;
         }
         if meta.is_dir() {
-            walk_dir_no_symlinks(root, &path, depth + 1, out, dir_mtimes);
+            walk_dir_no_symlinks(root, &path, depth + 1, out, dir_fingerprints);
             continue;
         }
         if !meta.is_file() {
