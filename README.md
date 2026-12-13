@@ -1,8 +1,9 @@
-> **IMPORTANT!** This is the **Legacy Python CLI (V1)** version of this program.
-> All current development is happening in the **[Rust Application (V3)](rust-app/)** folder.
-> You should **definitely** use the new, high-performance native app instead.
+> **IMPORTANT!** The files in this root folder are the **Legacy Python CLI (V1)** version of Remixatron.
+> Current development lives in **[Remixatron V4 (`gemini-app/`)](gemini-app/)** - a standalone Rust server and ambient web player powered by local BeatThis beat tracking and Gemini musical section mapping.
 >
-> 🚀 **[Go to the New Remixatron (Rust App)](rust-app/)**
+> **[Go to Remixatron V4 (`gemini-app/`)](gemini-app/)** - [User Guide](gemini-app/GUIDE.md) | [How It Works](gemini-app/HOW_IT_WORKS.md)
+>
+> Looking for the previous standalone desktop app? See **[Remixatron V3 (`rust-app/`)](rust-app/)**.
 
 # Remixatron
 (c) 2017-2022 - Dave Rensin - drensin@gmail.com  
