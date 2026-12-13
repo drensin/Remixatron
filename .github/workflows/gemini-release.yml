@@ -1,0 +1,142 @@
+name: Remixatron V4 Release
+
+on:
+  push:
+    tags:
+      - 'gemini-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-archives:
+    name: Build ${{ matrix.asset_name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            asset_name: remixatron-v4-linux-x86_64
+            archive_ext: tar.gz
+            bin_name: remixatron-server
+            lib_sub: linux
+            lib_file: libonnxruntime.so
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            asset_name: remixatron-v4-macos-aarch64
+            archive_ext: tar.gz
+            bin_name: remixatron-server
+            lib_sub: macos
+            lib_file: libonnxruntime.dylib
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            asset_name: remixatron-v4-macos-x86_64
+            archive_ext: tar.gz
+            bin_name: remixatron-server
+            lib_sub: macos
+            lib_file: libonnxruntime.dylib
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            asset_name: remixatron-v4-windows-x86_64
+            archive_ext: zip
+            bin_name: remixatron-server.exe
+            lib_sub: win
+            lib_file: onnxruntime.dll
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './gemini-app -> target'
+          key: ${{ matrix.target }}
+
+      - name: Build release binary
+        working-directory: gemini-app
+        run: cargo build --release --target ${{ matrix.target }}
+
+      - name: Stage and package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/${{ matrix.asset_name }}"
+          mkdir -p "$STAGE/models" "$STAGE/libs/${{ matrix.lib_sub }}"
+          cp "gemini-app/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$STAGE/"
+          chmod +x "$STAGE/${{ matrix.bin_name }}"
+          cp "rust-app/src-tauri/models/MelSpectrogram_Ultimate.onnx" "$STAGE/models/"
+          cp "rust-app/src-tauri/models/BeatThis_small0.onnx" "$STAGE/models/"
+          cp -L "rust-app/src-tauri/libs/${{ matrix.lib_sub }}/${{ matrix.lib_file }}" \
+            "$STAGE/libs/${{ matrix.lib_sub }}/${{ matrix.lib_file }}"
+          cp "gemini-app/README.md" "gemini-app/GUIDE.md" "LICENSE" "$STAGE/"
+          tar -C dist -czf "dist/${{ matrix.asset_name }}.tar.gz" "${{ matrix.asset_name }}"
+
+      - name: Stage and package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = "dist/${{ matrix.asset_name }}"
+          New-Item -ItemType Directory -Force -Path "$stage/models" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage/libs/${{ matrix.lib_sub }}" | Out-Null
+          Copy-Item "gemini-app/target/${{ matrix.target }}/release/${{ matrix.bin_name }}" "$stage/"
+          Copy-Item "rust-app/src-tauri/models/MelSpectrogram_Ultimate.onnx" "$stage/models/"
+          Copy-Item "rust-app/src-tauri/models/BeatThis_small0.onnx" "$stage/models/"
+          Copy-Item "rust-app/src-tauri/libs/${{ matrix.lib_sub }}/${{ matrix.lib_file }}" `
+            "$stage/libs/${{ matrix.lib_sub }}/${{ matrix.lib_file }}"
+          Copy-Item "gemini-app/README.md", "gemini-app/GUIDE.md", "LICENSE" "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "dist/${{ matrix.asset_name }}.zip" -Force
+
+      - name: Smoke test binary CLI (native host)
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          "dist/${{ matrix.asset_name }}/${{ matrix.bin_name }}" --version
+
+      - name: Upload release archive artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.asset_name }}
+          path: dist/${{ matrix.asset_name }}.${{ matrix.archive_ext }}
+
+  publish-release:
+    name: Create draft GitHub Release
+    needs: build-archives
+    if: startsWith(github.ref, 'refs/tags/gemini-v')
+    runs-on: ubuntu-22.04
+
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Publish draft GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          generate_release_notes: true
+          name: Remixatron V4 (${{ github.ref_name }})
+          body: |
+            Self-contained native archives for **Remixatron V4** (`remixatron-server`), bundling the BeatThis ONNX models and ONNX Runtime library for macOS, Windows, and Linux.
+
+            See [GUIDE.md](https://github.com/drensin/Remixatron/blob/${{ github.ref_name }}/gemini-app/GUIDE.md) for quick-start instructions.
+          files: |
+            release-assets/*.tar.gz
+            release-assets/*.zip
+            release-assets/SHA256SUMS.txt

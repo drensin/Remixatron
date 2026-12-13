@@ -1,0 +1,92 @@
+name: Remixatron V4 CI
+
+on:
+  push:
+    branches:
+      - master
+      - v4-gemini-app
+    paths:
+      - 'gemini-app/**'
+      - '.github/workflows/gemini-*.yml'
+  pull_request:
+    paths:
+      - 'gemini-app/**'
+      - '.github/workflows/gemini-*.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: gemini-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    name: Lint, docs, and tests (Linux)
+    runs-on: ubuntu-22.04
+    defaults:
+      run:
+        working-directory: gemini-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './gemini-app -> target'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '22'
+
+      - name: Check Rust formatting
+        run: cargo fmt --check
+
+      - name: Build Rust docs without warnings
+        env:
+          RUSTDOCFLAGS: '-D warnings'
+        run: cargo doc --no-deps
+
+      - name: Run Clippy lints
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run Rust test suite
+        run: cargo test
+
+      - name: Run JavaScript unit tests
+        run: node --test tests/web/remix-engine.test.mjs
+
+  cross-platform-build:
+    name: Build and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, macos-latest, windows-latest]
+    defaults:
+      run:
+        working-directory: gemini-app
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './gemini-app -> target'
+
+      - name: Run Rust test suite
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
