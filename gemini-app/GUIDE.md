@@ -30,7 +30,7 @@ Pre-built native releases are published on the [GitHub Releases](https://github.
 
 ### Linux
 
-1. Download the `.tar.gz` release archive for Linux (`x86_64` or `aarch64`).
+1. Download the `.tar.gz` release archive for Linux (`x86_64`).
 2. Extract it with `tar -xzf remixatron-v4-linux-*.tar.gz`.
 3. Keep `remixatron-server`, `models/`, and `libs/` in the same directory.
 
