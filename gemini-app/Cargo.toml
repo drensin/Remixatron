@@ -1,0 +1,45 @@
+[package]
+name = "remixatron-server"
+version = "4.0.0"
+description = "Headless Remixatron V4 server: BeatThis ONNX + Gemini + embedded web player"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT"
+
+[lib]
+name = "remixatron_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "remixatron-server"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.7", features = ["multipart"] }
+base64 = "0.22"
+clap = { version = "4", features = ["derive"] }
+dirs = "5"
+hex = "0.4"
+include_dir = "0.7.4"
+mime_guess = "2.0.5"
+ndarray = "0.16.1"
+ort = { version = "=2.0.0-rc.10", features = ["load-dynamic", "ndarray"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rubato = "0.14.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+symphonia = { version = "0.5.5", features = ["all"] }
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower = { version = "0.4", features = ["util"] }
+tower-http = { version = "0.5", features = ["fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

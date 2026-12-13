@@ -1,0 +1,649 @@
+/**
+ * @fileoverview Unit test suite for Remixatron V4's browser remix engine,
+ * acoustic mood feature extraction, Web Audio player, and ambient visualizer
+ * geometry helpers.
+ *
+ * Run via: `node --test tests/web/remix-engine.test.mjs`
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {RemixAudioPlayer} from '../../web/js/audio-player.js';
+import {
+  buildJumpGraph,
+  buildVizPayload,
+  computeBeatAcousticFeatures,
+  computeSpanSimilarity,
+  computeWaveformEnvelope,
+  createJukeboxPolicy,
+  detectFadeOutTime,
+  inferSectionType,
+  normalizeFourFourDownbeats,
+  normalizeSections,
+  REMIX_VARIETY_PRESETS,
+  selectRankedCandidate,
+  snapSectionsToDownbeats,
+  stepJukeboxPolicy,
+} from '../../web/js/remix-engine.js';
+import {computeRingHitBeat} from '../../web/js/viz.js';
+
+/**
+ * Generates synthetic mono sine audio for acoustic feature and guard tests.
+ *
+ * @param {number} durationSec Total duration in seconds.
+ * @param {number} sampleRate Sample rate in Hertz.
+ * @param {function(number): {freqs: !Array<number>, amp: number}} specFn
+ *     Callback returning frequencies and amplitude at time `t`.
+ * @return {!Float32Array} Generated PCM samples.
+ */
+function synthesizeAudio(durationSec, sampleRate, specFn) {
+  const n = Math.floor(durationSec * sampleRate);
+  const out = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const t = i / sampleRate;
+    const {freqs, amp} = specFn(t);
+    let val = 0;
+    for (const f of freqs) {
+      val += Math.sin(2 * Math.PI * f * t);
+    }
+    out[i] = freqs.length > 0 ? (val / freqs.length) * amp : 0;
+  }
+  return out;
+}
+
+/**
+ * Creates a minimal fake Web AudioContext for deterministic Node tests.
+ *
+ * @return {!Object} Fake AudioContext with manual clock advancement.
+ */
+function createFakeAudioContext() {
+  let currentTime = 0;
+  const startedSources = [];
+  const ctx = {
+    state: 'running',
+    sampleRate: 22050,
+    destination: {connect() {}},
+    get currentTime() {
+      return currentTime;
+    },
+    advance(sec) {
+      currentTime += sec;
+    },
+    async resume() {
+      ctx.state = 'running';
+    },
+    createBuffer(channels, length, sr) {
+      return {
+        numberOfChannels: channels,
+        length,
+        sampleRate: sr,
+        duration: length / sr,
+        getChannelData() {
+          return new Float32Array(length);
+        },
+      };
+    },
+    createGain() {
+      return {
+        gain: {
+          value: 1,
+          setValueAtTime() {},
+          setValueCurveAtTime() {},
+          cancelScheduledValues() {},
+        },
+        connect() {},
+        disconnect() {},
+      };
+    },
+    createAnalyser() {
+      return {
+        fftSize: 256,
+        frequencyBinCount: 128,
+        connect() {},
+        getByteFrequencyData(arr) {
+          arr.fill(64);
+        },
+      };
+    },
+    createBufferSource() {
+      const src = {
+        buffer: null,
+        onended: null,
+        startedAt: null,
+        offset: null,
+        stoppedAt: null,
+        connect() {},
+        disconnect() {},
+        start(when = 0, offset = 0) {
+          src.startedAt = when;
+          src.offset = offset;
+          startedSources.push(src);
+        },
+        stop(when = 0) {
+          src.stoppedAt = when;
+        },
+      };
+      return src;
+    },
+    startedSources,
+  };
+  return ctx;
+}
+
+test('normalizeSections handles unsorted, overlapping, and gapped spans',
+    () => {
+  const sections = normalizeSections([
+    {id: 'b', label: 'Chorus 1', start: 20, end: 40},
+    {id: 'a', label: 'Verse 1', start: 2, end: 22},
+  ], 50);
+  assert.equal(sections[0].start, 0);
+  assert.equal(sections[0].sectionType, 'transition');
+  assert.equal(sections[1].id, 'a');
+  assert.equal(sections[2].start, 22);
+  assert.equal(sections[sections.length - 1].end, 50);
+});
+
+test('inferSectionType strips trailing occurrence numbers consistently', () => {
+  assert.equal(inferSectionType('Chorus 1'), 'chorus');
+  assert.equal(inferSectionType('Verse 3'), 'verse');
+  assert.equal(inferSectionType('Horn Riff Intro'), 'horn_riff_intro');
+});
+
+test('normalizeFourFourDownbeats removes Beat-3 half-bar artifacts', () => {
+  const beats = [];
+  const rawDownbeats = [];
+  for (let i = 0; i < 64; i++) {
+    const t = i * 0.5;
+    beats.push(t);
+    if (i % 4 === 0 || i === 18) {
+      rawDownbeats.push(t);
+    }
+  }
+  const cleaned = normalizeFourFourDownbeats(beats, rawDownbeats);
+  assert.ok(!cleaned.includes(18 * 0.5));
+  assert.equal(cleaned.length, 16);
+});
+
+test('REMIX_VARIETY_PRESETS hit exact buildPhrasePool cutoffs', () => {
+  assert.equal(REMIX_VARIETY_PRESETS.infrequent, 0.15);
+  assert.equal(REMIX_VARIETY_PRESETS.balanced, 0.35);
+  assert.equal(REMIX_VARIETY_PRESETS.often, 0.75);
+  assert.ok(REMIX_VARIETY_PRESETS.infrequent <= 0.20);
+  assert.ok(REMIX_VARIETY_PRESETS.balanced > 0.20 &&
+      REMIX_VARIETY_PRESETS.balanced < 0.70);
+  assert.ok(REMIX_VARIETY_PRESETS.often >= 0.70);
+});
+
+test('computeBeatAcousticFeatures extracts positive energy & centroid', () => {
+  const sr = 22050;
+  // Beat 0: loud low bass (110 Hz); Beat 1: quiet bright treble (4000 Hz).
+  const audio = synthesizeAudio(1.0, sr, (t) => {
+    if (t < 0.5) {
+      return {freqs: [110, 220], amp: 0.9};
+    }
+    return {freqs: [3500, 5000], amp: 0.3};
+  });
+  const beats = [
+    {start: 0.0, end: 0.5},
+    {start: 0.5, end: 1.0},
+  ];
+  const feat = computeBeatAcousticFeatures(audio, sr, beats);
+  assert.ok(feat);
+  assert.equal(feat.energy.length, 2);
+  assert.equal(feat.centroid.length, 2);
+  // Loud bass beat has peak energy 1.0 and low spectral centroid.
+  assert.ok(feat.energy[0] > 0.95);
+  assert.ok(feat.energy[1] > 0.2 && feat.energy[1] < 0.5);
+  assert.ok(feat.centroid[0] >= 0 && feat.centroid[0] < 0.35);
+  // Bright treble beat has much higher centroid than bass beat.
+  assert.ok(feat.centroid[1] > 0.7 && feat.centroid[1] <= 1.0);
+  assert.ok(feat.centroid[1] > feat.centroid[0] + 0.4);
+});
+
+test('snapSectionsToDownbeats sets mood fields and honors server bars',
+    () => {
+  const sr = 22050;
+  const audio = synthesizeAudio(16.0, sr, (t) => ({
+    freqs: t < 8.0 ? [220, 440] : [880, 1760],
+    amp: t < 8.0 ? 0.5 : 0.9,
+  }));
+  const beatTimes = [];
+  const dbTimes = [];
+  for (let i = 0; i < 32; i++) {
+    beatTimes.push(i * 0.5);
+    if (i % 4 === 0) {
+      dbTimes.push(i * 0.5);
+    }
+  }
+  const rawSections = [
+    {
+      id: 'sec_1',
+      label: 'Verse 1',
+      sectionType: 'verse_bed',
+      harmonicGroup: 'verse_bed',
+      start: 0,
+      end: 8,
+    },
+    {
+      id: 'sec_2',
+      label: 'Chorus 1',
+      sectionType: 'chorus_bed',
+      harmonicGroup: 'chorus_bed',
+      start: 8,
+      end: 16,
+    },
+  ];
+
+  const snapped = snapSectionsToDownbeats(
+      beatTimes, dbTimes, rawSections, 16.0, {
+        channelData: audio,
+        sampleRate: sr,
+        skipDownbeatNormalization: true,
+      });
+
+  assert.equal(snapped.beats.length, 32);
+  // Novelty is 1.0 strictly at section transition (beat 16) and 0 elsewhere.
+  assert.equal(snapped.beats[0].novelty, 0.0);
+  assert.equal(snapped.beats[15].novelty, 0.0);
+  assert.equal(snapped.beats[16].novelty, 1.0);
+  assert.equal(snapped.beats[17].novelty, 0.0);
+  assert.ok(snapped.beats[16].energy > snapped.beats[0].energy);
+  assert.ok(snapped.beats[16].centroid > snapped.beats[0].centroid);
+});
+
+test('computeWaveformEnvelope produces 720 normalized RMS bins', () => {
+  const pcm = new Float32Array(7200);
+  for (let i = 0; i < 3600; i++) {
+    pcm[i] = 0.25;
+  }
+  for (let i = 3600; i < 7200; i++) {
+    pcm[i] = 0.75;
+  }
+  const env = computeWaveformEnvelope(pcm, 720);
+  assert.equal(env.length, 720);
+  assert.ok(Math.abs(env[10] - 1 / 3) < 0.02);
+  assert.ok(Math.abs(env[600] - 1.0) < 0.02);
+});
+
+test('buildVizPayload assigns same cluster ID to shared backing beds',
+    () => {
+  const sections = [
+    {
+      id: 'sec_1',
+      label: 'Horn Riff Intro',
+      sectionType: 'horn_riff_bed',
+      harmonicGroup: 'horn_riff_bed',
+      start: 0,
+      end: 10,
+    },
+    {
+      id: 'sec_2',
+      label: 'Verse 1',
+      sectionType: 'verse_bed',
+      harmonicGroup: 'verse_bed',
+      start: 10,
+      end: 20,
+    },
+    {
+      id: 'sec_3',
+      label: 'Flute Solo',
+      sectionType: 'horn_riff_bed',
+      harmonicGroup: 'horn_riff_bed',
+      start: 20,
+      end: 30,
+    },
+  ];
+  const beats = [
+    {start: 0, duration: 0.5, sectionIndex: 0, jumps: [2], energy: 0.8,
+      centroid: 0.4, novelty: 0},
+    {start: 10, duration: 0.5, sectionIndex: 1, jumps: [], energy: 0.6,
+      centroid: 0.5, novelty: 1},
+    {start: 20, duration: 0.5, sectionIndex: 2, jumps: [0], energy: 0.85,
+      centroid: 0.7, novelty: 1},
+  ];
+  const payload = buildVizPayload(beats, sections, 30);
+  assert.equal(payload.duration, 30);
+  assert.equal(payload.segments[0].label, 0);
+  assert.equal(payload.segments[1].label, 1);
+  // Horn Riff Intro and Flute Solo share harmonicGroup -> same ring color!
+  assert.equal(payload.segments[2].label, 0);
+  assert.equal(payload.beats[2].cluster, 0);
+  assert.deepEqual(payload.beats[0].jump_candidates, [2]);
+});
+
+test('computeRingHitBeat maps clockwise angles and rejects center', () => {
+  const beats = [
+    {start: 0},
+    {start: 25},
+    {start: 50},
+    {start: 75},
+  ];
+  const r = 200;
+  // Center click (dist = 0) -> outside ring band -> -1.
+  assert.equal(computeRingHitBeat(0, 0, r, 100, beats), -1);
+  // Far outside (dist = 260) -> -1.
+  assert.equal(computeRingHitBeat(0, -260, r, 100, beats), -1);
+  // 12 o'clock (0, -200) -> 0s -> beat 0.
+  assert.equal(computeRingHitBeat(0, -200, r, 100, beats), 0);
+  // 3 o'clock (200, 0) -> 25s -> beat 1.
+  assert.equal(computeRingHitBeat(200, 0, r, 100, beats), 1);
+  // 6 o'clock (0, 200) -> 50s -> beat 2.
+  assert.equal(computeRingHitBeat(0, 200, r, 100, beats), 2);
+  // 9 o'clock (-200, 0) -> 75s -> beat 3.
+  assert.equal(computeRingHitBeat(-200, 0, r, 100, beats), 3);
+});
+
+test('buildJumpGraph strictBeatLock vs loose mode and acoustic guards', () => {
+  const beatTimes = [];
+  const dbTimes = [];
+  for (let i = 0; i < 64; i++) {
+    beatTimes.push(i * 0.5);
+    if (i % 4 === 0) {
+      dbTimes.push(i * 0.5);
+    }
+  }
+  const rawSections = [
+    {
+      id: 'v1',
+      label: 'Verse 1',
+      sectionType: 'verse_bed',
+      harmonicGroup: 'verse_bed',
+      isCyclicVamp: true,
+      start: 0,
+      end: 16,
+      jumpTo: ['v2'],
+    },
+    {
+      id: 'v2',
+      label: 'Verse 2',
+      sectionType: 'verse_bed',
+      harmonicGroup: 'verse_bed',
+      isCyclicVamp: true,
+      start: 16,
+      end: 32,
+      jumpTo: ['v1'],
+    },
+  ];
+  const snapped = snapSectionsToDownbeats(beatTimes, dbTimes, rawSections, 32);
+
+  const loose = buildJumpGraph(snapped.beats, snapped.sections, 32, 32, {
+    strictBeatLock: false,
+  });
+  const looseEdges = loose.edgeCount;
+
+  const strict = buildJumpGraph(snapped.beats, snapped.sections, 32, 32, {
+    strictBeatLock: true,
+  });
+  // Strict mode links k -> k+1 between twins only; loose adds cyclic vamp +
+  // section-end transitions so loose has strictly more edges.
+  assert.ok(strict.edgeCount > 0);
+  assert.ok(looseEdges > strict.edgeCount);
+  assert.ok(snapped.beats[0].jumps.includes(33));
+});
+
+test('computeSpanSimilarity separates matching vs dissimilar chords', () => {
+  const sr = 22050;
+  // 0..4s: C major (261.63, 329.63, 392.00)
+  // 4..8s: C major repeat
+  // 8..12s: F# major (369.99, 466.16, 554.37)
+  const audio = synthesizeAudio(12.0, sr, (t) => {
+    if (t < 8.0) {
+      return {freqs: [261.63, 329.63, 392.0], amp: 0.7};
+    }
+    return {freqs: [369.99, 466.16, 554.37], amp: 0.7};
+  });
+  const beats = [];
+  for (let i = 0; i < 24; i++) {
+    beats.push({start: i * 0.5, end: (i + 1) * 0.5});
+  }
+  const feat = computeBeatAcousticFeatures(audio, sr, beats);
+  const same = computeSpanSimilarity(feat, 0, 8, 8);
+  const diff = computeSpanSimilarity(feat, 0, 16, 8);
+  assert.ok(same.valid && diff.valid);
+  assert.ok(same.chroma > 0.9);
+  assert.ok(diff.chroma < 0.2);
+});
+
+test('detectFadeOutTime trims quiet ending tail on >= 60s tracks', () => {
+  const sr = 1000;
+  const dur = 70;
+  const pcm = new Float32Array(sr * dur);
+  for (let i = 0; i < sr * 60; i++) {
+    pcm[i] = 0.5 * Math.sin(i * 0.1);
+  }
+  for (let i = sr * 60; i < sr * 70; i++) {
+    pcm[i] = 0.005 * Math.sin(i * 0.1);
+  }
+  const beats = [];
+  for (let i = 0; i < 140; i++) {
+    beats.push({start: i * 0.5, end: (i + 1) * 0.5});
+  }
+  const horizon = detectFadeOutTime(beats, pcm, sr, dur);
+  assert.ok(horizon <= 62.5 && horizon >= 58.0);
+});
+
+test('stepJukeboxPolicy and selectRankedCandidate enforce recency and guard',
+    () => {
+  const beats = [];
+  for (let i = 0; i < 40; i++) {
+    beats.push({
+      index: i,
+      start: i * 0.5,
+      end: (i + 1) * 0.5,
+      duration: 0.5,
+      isDownbeat: i % 4 === 0,
+      beatInBar: i % 4,
+      sectionIndex: i < 20 ? 0 : 1,
+      jumps: i < 20 ? [i + 20] : [i - 20],
+    });
+  }
+  const ranked = selectRankedCandidate([10, 30], 5, [30], 40, 0.2);
+  assert.equal(ranked, 10);
+
+  const policy = createJukeboxPolicy(beats, {
+    jumpChance: REMIX_VARIETY_PRESETS.often,
+    loopGuardBeatIndex: 38,
+    rng: () => 0.0,
+  });
+  let jumped = false;
+  let cur = 0;
+  for (let step = 0; step < 30; step++) {
+    const dec = stepJukeboxPolicy(policy, {
+      beats,
+      currentBeatIndex: cur,
+      pendingForceJump: false,
+      rng: () => 0.0,
+    });
+    if (dec.didJump) {
+      jumped = true;
+      break;
+    }
+    cur = dec.nextBeatIndex;
+  }
+  assert.ok(jumped);
+
+  const forced = stepJukeboxPolicy(policy, {
+    beats,
+    currentBeatIndex: 38,
+    pendingForceJump: false,
+    rng: () => 0,
+  });
+  assert.equal(forced.didJump, true);
+  assert.equal(forced.reason, 'loop_guard');
+});
+
+test('RemixAudioPlayer tracks audible seqPos/seqLen and unlocks audio',
+    async () => {
+  const fakeCtx = createFakeAudioContext();
+  const jumps = [];
+  const player = new RemixAudioPlayer({
+    createAudioContext: () => fakeCtx,
+    useTimerWorker: false,
+    onJump: (e) => jumps.push(e),
+  });
+
+  // Synchronous Safari unlock primes AudioContext with a 1-sample buffer.
+  player.unlockAudio();
+  assert.equal(player.getAudioContextState(), 'running');
+  assert.equal(fakeCtx.startedSources.length, 1);
+
+  const beats = [];
+  for (let i = 0; i < 32; i++) {
+    beats.push({
+      index: i,
+      start: i * 0.5,
+      end: (i + 1) * 0.5,
+      duration: 0.5,
+      isDownbeat: i % 4 === 0,
+      beatInBar: i % 4,
+      sectionIndex: i < 16 ? 0 : 1,
+      jumps: i < 16 ? [i + 16] : [i - 16],
+    });
+  }
+  const buf = fakeCtx.createBuffer(1, 22050 * 16, 22050);
+  player.loadTrack(buf, beats, 30);
+  await player.play();
+
+  const snap0 = player.getSnapshot();
+  assert.equal(snap0.isPlaying, true);
+  assert.equal(snap0.sectionIndex, 0);
+  assert.equal(snap0.seqPos, 0);
+  assert.ok(snap0.seqLen > 0);
+
+  // Seek while playing updates audible beat, sectionIndex, and fires onJump.
+  fakeCtx.advance(0.1);
+  player.seekToBeat(20, {reason: 'click_seek'});
+  fakeCtx.advance(0.05);
+  const snapSeek = player.getSnapshot();
+  assert.equal(snapSeek.beatIndex, 20);
+  assert.equal(snapSeek.sectionIndex, 1);
+  assert.equal(jumps.length, 1);
+  assert.equal(jumps[0].toBeatIndex, 20);
+
+  player.releaseAudio();
+  assert.equal(player.getSnapshot().isPlaying, false);
+});
+
+test('RemixAudioPlayer handles hanging Safari resume() without deadlock',
+    async () => {
+  const fakeCtx = createFakeAudioContext();
+  fakeCtx.state = 'interrupted';
+  // Simulate iOS Safari returning a never-resolving resume() outside a gesture.
+  fakeCtx.resume = () => new Promise(() => {});
+
+  const player = new RemixAudioPlayer({
+    createAudioContext: () => fakeCtx,
+    useTimerWorker: false,
+  });
+  const beats = [
+    {index: 0, start: 0, end: 0.5, duration: 0.5, isDownbeat: true,
+      beatInBar: 0, sectionIndex: 0, jumps: [0]},
+  ];
+  const buf = fakeCtx.createBuffer(1, 22050 * 4, 22050);
+  player.loadTrack(buf, beats, 0);
+
+  // Must resolve via the 350 ms guard rather than hanging forever, and must
+  // NOT falsely mark isPlaying === true while context is not 'running'.
+  await player.play();
+  assert.equal(player.getSnapshot().isPlaying, false);
+  assert.equal(player.getAudioContextState(), 'interrupted');
+});
+
+test('computeRingHitBeat respects exact inner/outer touch band bounds', () => {
+  const beats = [{start: 0}, {start: 50}];
+  const r = 200;
+  // Exact inner bound (radius - 36 = 164) and outer bound (radius + 24 = 224).
+  assert.equal(computeRingHitBeat(0, -164, r, 100, beats), 0);
+  assert.equal(computeRingHitBeat(0, -224, r, 100, beats), 0);
+  assert.equal(computeRingHitBeat(0, -163, r, 100, beats), -1);
+  assert.equal(computeRingHitBeat(0, -225, r, 100, beats), -1);
+  assert.equal(computeRingHitBeat(0, -200, r, 100, []), -1);
+});
+
+test('snapSectionsToDownbeats acoustically snaps 1-bar drifted twins', () => {
+  // Build a 24-bar (96-beat) synthetic track at 120 BPM (0.5 s/beat, 2 s/bar):
+  //   B0-B4:  Chorus 1 (4 bars, distinct chord progression C -> G -> Am -> F)
+  //   B4-B7:  Interlude (3 bars, true length = 3 bars!)
+  //   B7-B11: Chorus 2 (4 bars, identical C -> G -> Am -> F chord progression)
+  //   B11-B15: Bridge (4 bars, distinct E -> B -> C#m -> A)
+  //   B15-B19: Chorus 3 (4 bars, identical C -> G -> Am -> F)
+  //   B19-B24: Outro (5 bars)
+  const sr = 22050;
+  const totalBars = 24;
+  const totalBeats = totalBars * 4;
+  const durationSec = totalBeats * 0.5;
+  const beatTimes = [];
+  const downbeatTimes = [];
+  for (let i = 0; i < totalBeats; i++) {
+    beatTimes.push(i * 0.5);
+    if (i % 4 === 0) {
+      downbeatTimes.push(i * 0.5);
+    }
+  }
+
+  // Synthesize distinct pitch-class chords per bar so chroma/timbre peaks
+  // sharply at exact bar alignment.
+  const barFreqs = [
+    261.63, 392.00, 440.00, 349.23, // B0-B3: Chorus 1 (C, G, A, F)
+    311.13, 293.66, 369.99,         // B4-B6: 3-bar Interlude (Eb, D, F#)
+    261.63, 392.00, 440.00, 349.23, // B7-B10: Chorus 2 (C, G, A, F)
+    329.63, 493.88, 277.18, 440.00, // B11-B14: Bridge (E, B, C#, A)
+    261.63, 392.00, 440.00, 349.23, // B15-B18: Chorus 3 (C, G, A, F)
+    233.08, 233.08, 233.08, 233.08, 233.08, // B19-B23: Outro (Bb)
+  ];
+  const pcm = new Float32Array(Math.floor(sr * durationSec));
+  for (let bar = 0; bar < totalBars; bar++) {
+    const f0 = barFreqs[bar];
+    const startS = bar * 2 * sr;
+    const endS = Math.min(pcm.length, (bar + 1) * 2 * sr);
+    for (let s = startS; s < endS; s++) {
+      const t = s / sr;
+      pcm[s] = 0.5 * Math.sin(2 * Math.PI * f0 * t) +
+          0.25 * Math.sin(2 * Math.PI * f0 * 1.5 * t);
+    }
+  }
+
+  // Simulate Gemini expecting a 4-bar interlude (B4-B8), pushing Chorus 2,
+  // Bridge, Chorus 3, and Outro all 1 bar late (+2.0 seconds).
+  const driftedSections = [
+    {id: 'c1', label: 'Chorus 1', sectionType: 'chorus_bed',
+      harmonicGroup: 'chorus_bed', isCyclicVamp: false,
+      start: 0, end: 8, jumpTo: ['c2'], noJumpOut: false, noJumpIn: false},
+    {id: 'interlude', label: 'Interlude', sectionType: 'interlude_bed',
+      harmonicGroup: 'interlude_bed', isCyclicVamp: true,
+      start: 8, end: 16, jumpTo: ['c2'], noJumpOut: false, noJumpIn: false},
+    {id: 'c2', label: 'Chorus 2', sectionType: 'chorus_bed',
+      harmonicGroup: 'chorus_bed', isCyclicVamp: false,
+      start: 16, end: 24, jumpTo: ['bridge'],
+      noJumpOut: false, noJumpIn: false},
+    {id: 'bridge', label: 'Bridge', sectionType: 'bridge_bed',
+      harmonicGroup: 'bridge_bed', isCyclicVamp: false,
+      start: 24, end: 32, jumpTo: ['c3'], noJumpOut: false, noJumpIn: false},
+    {id: 'c3', label: 'Chorus 3', sectionType: 'chorus_bed',
+      harmonicGroup: 'chorus_bed', isCyclicVamp: false,
+      start: 32, end: 40, jumpTo: ['c1'], noJumpOut: false, noJumpIn: false},
+    {id: 'outro', label: 'Outro', sectionType: 'outro_bed',
+      harmonicGroup: 'outro_bed', isCyclicVamp: false,
+      start: 40, end: 48, jumpTo: [], noJumpOut: true, noJumpIn: true},
+  ];
+
+  const out = snapSectionsToDownbeats(
+      beatTimes, downbeatTimes, driftedSections, durationSec,
+      {channelData: pcm, sampleRate: sr});
+  const byId = new Map(out.sections.map((s) => [s.id, s]));
+
+  // Interlude must shrink to its true 3 bars (8s -> 14s), and Chorus 2,
+  // Bridge, Chorus 3, and Outro must all snap back by -1 bar (-2.0 s).
+  assert.equal(byId.get('c1').start, 0);
+  assert.equal(byId.get('c1').end, 8);
+  assert.equal(byId.get('interlude').start, 8);
+  assert.equal(byId.get('interlude').end, 14);
+  assert.equal(byId.get('c2').start, 14);
+  assert.equal(byId.get('c2').end, 22);
+  assert.equal(byId.get('bridge').start, 22);
+  assert.equal(byId.get('bridge').end, 30);
+  assert.equal(byId.get('c3').start, 30);
+  assert.equal(byId.get('c3').end, 38);
+  assert.equal(byId.get('outro').start, 38);
+});

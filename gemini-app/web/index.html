@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#000">
+  <meta name="color-scheme" content="dark">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta
+      name="apple-mobile-web-app-status-bar-style"
+      content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Remixatron">
+  <title>Remixatron // Infinite Walk</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180"
+      href="/assets/apple-touch-icon.png">
+  <link rel="icon" type="image/png" sizes="192x192"
+      href="/assets/icon-192.png">
+  <link rel="icon" href="/assets/favicon.ico">
+  <link rel="stylesheet" href="/styles.css">
+  <script type="module" src="/js/main.js"></script>
+</head>
+<body>
+  <!-- Layer 0: Full-Bleed Ambient Visualization Stage -->
+  <div id="viz-layer">
+    <canvas id="bg-shader"></canvas>
+    <canvas id="lava-lamp"></canvas>
+    <canvas id="jukebox-canvas"></canvas>
+    <canvas id="sync-overlay"></canvas>
+  </div>
+
+  <!-- Layer 10: Calm Ambient UI Chrome -->
+  <div id="ui-layer">
+    <!-- Zero State: Centered Onboarding Card -->
+    <section
+        id="onboarding-card"
+        class="onboarding-card interactive"
+        aria-label="Load a Track">
+      <h1>Load a Track</h1>
+      <p class="onboarding-subtitle">
+        Paste a song link, drop an audio file, or pick a saved favorite.
+      </p>
+
+      <input
+          id="url-input"
+          class="m3-input"
+          type="url"
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="Paste any song or video URL...">
+
+      <div id="upload-dropzone" class="upload-dropzone" role="button"
+          tabindex="0" aria-label="Upload or drop an audio file">
+        <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M9 16h6v-6h4l-7-7-7 7h4zm-4 2h14v2H5z"></path>
+        </svg>
+        <span id="upload-label">Drop an audio file or browse</span>
+      </div>
+      <input
+          id="file-input"
+          class="sr-only"
+          type="file"
+          tabindex="-1"
+          accept="audio/*,.mp3,.m4a,.wav,.flac,.ogg,.opus,.aac">
+
+      <!-- Searchable Favorites Dropdown -->
+      <div id="favorites-container" class="picker-container hidden">
+        <button id="favorites-toggle" class="m3-text-btn" type="button">
+          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 17.27 18.18 21l-1.64-7.03L22 9.24l-7.19-.61L12 2
+              9.19 8.63 2 9.24l5.46 4.73L5.82 21z"></path>
+          </svg>
+          <span>Favorites</span>
+          <svg class="icon-svg dropdown-arrow" viewBox="0 0 24 24"
+              aria-hidden="true">
+            <path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"></path>
+          </svg>
+        </button>
+        <div id="favorites-dropdown" class="picker-dropdown hidden">
+          <input
+              id="favorites-search"
+              class="picker-search"
+              type="text"
+              placeholder="Search favorites...">
+          <ul id="favorites-list" class="picker-list"></ul>
+        </div>
+      </div>
+
+      <!-- Optional Server Music Library Dropdown -->
+      <div id="library-container" class="picker-container hidden">
+        <button id="library-toggle" class="m3-text-btn" type="button">
+          <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20 2H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V4a2
+              2 0 0 0-2-2zm-2 5h-3v5.5a2.5 2.5 0 0 1-5 0 2.5 2.5 0 0 1 2.5-2.5c
+              .57 0 1.08.19 1.5.51V5h4v2zM4 6H2v14a2 2 0 0 0 2 2h14v-2H4V6z">
+            </path>
+          </svg>
+          <span>Music Library</span>
+          <svg class="icon-svg dropdown-arrow" viewBox="0 0 24 24"
+              aria-hidden="true">
+            <path d="M7.41 8.59 12 13.17l4.59-4.58L18 10l-6 6-6-6z"></path>
+          </svg>
+        </button>
+        <div id="library-dropdown" class="picker-dropdown hidden">
+          <input
+              id="library-search"
+              class="picker-search"
+              type="text"
+              placeholder="Search library...">
+          <ul id="library-list" class="picker-list"></ul>
+        </div>
+      </div>
+
+      <button id="analyze-btn" class="m3-fab-extended" type="button">
+        <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M8 5v14l11-7z"></path>
+        </svg>
+        <span>Start Remix</span>
+      </button>
+    </section>
+
+    <!-- Active State: Floating Stadium Player -->
+    <div id="floating-player" class="floating-player interactive">
+      <div class="progress-bar-container" aria-hidden="true">
+        <div id="progress-bar-fill" class="progress-bar-fill"></div>
+      </div>
+
+      <img id="album-art-img" class="album-art hidden" alt="Album Art">
+      <div id="album-art-placeholder" class="album-art-placeholder"
+          aria-hidden="true">
+        <svg class="icon-svg" viewBox="0 0 24 24">
+          <path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"></path>
+        </svg>
+      </div>
+
+      <div class="track-info">
+        <div class="track-title-container">
+          <div id="track-title" class="track-title">
+            <span id="track-title-primary" class="track-title-text">
+              Remixatron
+            </span>
+            <span id="track-title-dup"
+                class="track-title-text track-title-duplicate"
+                aria-hidden="true">Remixatron</span>
+          </div>
+        </div>
+        <div id="status-msg" class="track-status">Ready</div>
+      </div>
+
+      <div class="controls">
+        <button id="pause-btn" class="m3-icon-btn" type="button"
+            title="Pause or Resume (Space)" aria-label="Pause or Resume">
+          <svg id="icon-pause" class="icon-svg-lg" viewBox="0 0 24 24"
+              aria-hidden="true">
+            <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1 14H9V8h2v8zm4
+              0h-2V8h2v8z"></path>
+          </svg>
+          <svg id="icon-play" class="icon-svg-lg hidden-icon"
+              viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-2 14.5v-9l6
+              4.5-6 4.5z"></path>
+          </svg>
+        </button>
+
+        <button id="stop-btn" class="m3-icon-btn" type="button"
+            title="Stop and Return" aria-label="Stop Playback">
+          <svg class="icon-svg-lg" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm4 14H8V8h8v8z">
+            </path>
+          </svg>
+        </button>
+
+        <button id="favorite-btn" class="m3-icon-btn" type="button"
+            title="Add to Favorites" aria-label="Toggle Favorite">
+          <svg id="icon-heart-outline" class="icon-svg-lg" viewBox="0 0 24 24"
+              aria-hidden="true">
+            <path d="M16.5 3c-1.74 0-3.41.81-4.5 2.09C10.91 3.81 9.24 3 7.5 3
+              4.42 3 2 5.42 2 8.5c0 3.78 3.4 6.86 8.55 11.54L12 21.35l1.45-1.32
+              C18.6 15.36 22 12.28 22 8.5 22 5.42 19.58 3 16.5 3zm-4.4 15.55
+              -.1.1-.1-.1C7.14 14.24 4 11.39 4 8.5 4 6.5 5.5 5 7.5 5c1.54 0
+              3.04.99 3.57 2.36h1.87C13.46 5.99 14.96 5 16.5 5c2 0 3.5 1.5
+              3.5 3.5 0 2.89-3.14 5.74-7.9 10.05z"></path>
+          </svg>
+          <svg id="icon-heart-filled" class="icon-svg-lg hidden-icon"
+              viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3
+              7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3
+              22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z"></path>
+          </svg>
+        </button>
+
+        <button id="fullscreen-btn" class="m3-icon-btn" type="button"
+            title="Toggle Fullscreen" aria-label="Toggle Fullscreen">
+          <svg id="icon-fs-enter" class="icon-svg-lg" viewBox="0 0 24 24"
+              aria-hidden="true">
+            <path d="M7 14H5v5h5v-2H7v-3zm-2-4h2V7h3V5H5v5zm12 7h-3v2h5v-5
+              h-2v3zM14 5v2h3v3h2V5h-5z"></path>
+          </svg>
+          <svg id="icon-fs-exit" class="icon-svg-lg hidden-icon"
+              viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M5 16h3v3h2v-5H5v2zm3-8H5v2h5V5H8v3zm6 11h2v-3h3v-2h-5
+              v5zm2-11V5h-2v5h5V8h-3z"></path>
+          </svg>
+        </button>
+
+        <div id="settings-container" class="settings-container">
+          <button id="settings-btn" class="m3-icon-btn" type="button"
+              title="Playback and Visual Settings"
+              aria-label="Settings" aria-expanded="false">
+            <svg class="icon-svg-lg" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03
+                -1.58a.49.49 0 0 0 .12-.61l-1.92-3.32a.49.49 0 0 0-.59-.22l
+                -2.39.96a7.04 7.04 0 0 0-1.62-.94l-.36-2.54a.48.48 0 0 0-.48
+                -.41h-3.84a.48.48 0 0 0-.48.41l-.36 2.54c-.59.24-1.13.57-1.62
+                .94l-2.39-.96a.49.49 0 0 0-.59.22L2.74 8.87a.48.48 0 0 0 .12
+                .61l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a
+                .49.49 0 0 0-.12.61l1.92 3.32c.12.22.37.29.59.22l2.39-.96c.5
+                .38 1.03.7 1.62.94l.36 2.54c.05.24.24.41.48.41h3.84c.24 0 .44
+                -.17.48-.41l.36-2.54c.59-.24 1.13-.56 1.62-.94l2.39.96c.22.08
+                .47 0 .59-.22l1.92-3.32a.49.49 0 0 0-.12-.61l-2.01-1.58zM12
+                15.6A3.6 3.6 0 1 1 12 8.4a3.6 3.6 0 0 1 0 7.2z"></path>
+            </svg>
+          </button>
+
+          <div id="settings-popover" class="settings-popover hidden"
+              role="dialog" aria-label="Remix Settings">
+            <div class="settings-group">
+              <div class="settings-label">Background</div>
+              <div class="pill-row" role="radiogroup" aria-label="Background">
+                <button class="pill-btn active" type="button" role="radio"
+                    aria-checked="true" data-bg-mode="none">None</button>
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false" data-bg-mode="fog">Fog</button>
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false" data-bg-mode="mist">Mist</button>
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false" data-bg-mode="lava">Lava Lamp</button>
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-label">Remix Style</div>
+              <div class="pill-row" role="radiogroup" aria-label="Remix Style">
+                <button class="pill-btn active" type="button" role="radio"
+                    aria-checked="true" data-remix-style="loose">Loose</button>
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false"
+                    data-remix-style="strict">Strict</button>
+              </div>
+              <div id="remix-style-hint" class="settings-hint">
+                Blends matching parts and smooth transitions.
+              </div>
+            </div>
+
+            <div class="settings-group">
+              <div class="settings-label">Remix Variety</div>
+              <div class="pill-row" role="radiogroup"
+                  aria-label="Remix Variety">
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false"
+                    data-remix-variety="infrequent">Infrequent</button>
+                <button class="pill-btn active" type="button" role="radio"
+                    aria-checked="true"
+                    data-remix-variety="balanced">Balanced</button>
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false"
+                    data-remix-variety="often">Often</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 5-Second Undo Toast for Favorite Removal -->
+    <div id="undo-toast" class="undo-toast hidden interactive" role="status">
+      <span id="toast-message" class="toast-message">
+        Removed from Favorites
+      </span>
+      <button id="toast-undo-btn" class="toast-action" type="button">
+        Undo
+      </button>
+    </div>
+
+    <!-- Persistent Error Snackbar -->
+    <div id="error-snackbar" class="error-snackbar hidden interactive"
+        role="alert">
+      <svg class="icon-svg snackbar-icon" viewBox="0 0 24 24"
+          aria-hidden="true">
+        <path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 15h-2v-2h2v2zm0-4
+          h-2V7h2v6z"></path>
+      </svg>
+      <span id="snackbar-message" class="snackbar-message"></span>
+      <button id="snackbar-copy" class="snackbar-btn" type="button"
+          title="Copy error message" aria-label="Copy error message">
+        <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M16 1H4a2 2 0 0 0-2 2v14h2V3h12V1zm3 4H8a2 2 0 0 0-2 2v14a2
+            2 0 0 0 2 2h11a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H8V7h11v14z">
+          </path>
+        </svg>
+      </button>
+      <button id="snackbar-dismiss" class="snackbar-btn" type="button"
+          title="Dismiss" aria-label="Dismiss error">
+        <svg class="icon-svg" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M19 6.41 17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59
+            6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"></path>
+        </svg>
+      </button>
+    </div>
+  </div>
+</body>
+</html>
