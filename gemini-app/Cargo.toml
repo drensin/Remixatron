@@ -1,6 +1,6 @@
 [package]
 name = "remixatron-server"
-version = "4.0.0"
+version = "4.1.0"
 description = "Headless Remixatron V4 server: BeatThis ONNX + Gemini + embedded web player"
 edition = "2021"
 rust-version = "1.87"

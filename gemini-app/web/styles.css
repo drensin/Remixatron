@@ -428,8 +428,8 @@ body {
 /* --- Active State: Floating Stadium Player --- */
 .floating-player {
   align-items: center;
-  -webkit-backdrop-filter: blur(20px);
-  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(10px);
+  backdrop-filter: blur(10px);
   background-color: rgba(30, 30, 30, 0.48);
   border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: var(--md-sys-shape-corner-full);
@@ -676,6 +676,54 @@ body {
   font-weight: 600;
 }
 
+.settings-divider {
+  background: rgba(255, 255, 255, 0.1);
+  height: 1px;
+  margin: 14px 0;
+}
+
+.settings-action-btn {
+  align-items: center;
+  background: rgba(170, 204, 255, 0.12);
+  border: 1px solid rgba(170, 204, 255, 0.3);
+  border-radius: var(--md-sys-shape-corner-full);
+  color: var(--md-sys-color-primary);
+  cursor: pointer;
+  display: flex;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  justify-content: center;
+  padding: 8px 14px;
+  transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+  width: 100%;
+}
+
+.settings-action-btn:hover:not(:disabled) {
+  background: rgba(170, 204, 255, 0.22);
+  border-color: var(--md-sys-color-primary);
+}
+
+.settings-action-btn:disabled {
+  cursor: default;
+  opacity: 0.55;
+}
+
+.settings-action-btn.busy {
+  animation: reanalyze-pulse 1.8s ease-in-out infinite;
+  opacity: 0.9;
+}
+
+@keyframes reanalyze-pulse {
+  0%,
+  100% {
+    border-color: rgba(170, 204, 255, 0.35);
+  }
+  50% {
+    border-color: rgba(170, 204, 255, 0.85);
+  }
+}
+
 /* --- Undo Toast & Error Snackbar --- */
 .undo-toast {
   align-items: center;
@@ -806,5 +854,14 @@ body {
   .settings-popover {
     min-width: 252px;
     right: -8px;
+  }
+}
+
+/* Disable continuous backdrop re-blurring on touch and narrow viewports. */
+@media (hover: none), (pointer: coarse), (max-width: 600px) {
+  .floating-player {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background-color: rgba(20, 20, 24, 0.88);
   }
 }

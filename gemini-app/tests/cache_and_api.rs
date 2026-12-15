@@ -842,3 +842,222 @@ async fn url_sourced_tracks_never_persist_audio_and_reuse_analysis() {
     assert!(!permanent_dir.join("audio.m4a").exists());
     assert!(permanent_dir.join("analysis.json").is_file());
 }
+
+#[tokio::test]
+async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
+    let (app, tmp) = build_test_app(None);
+
+    // 1. Upload and analyze a synthetic WAV so audio + analysis.json exist.
+    let wav = make_synthetic_wav_bytes(16);
+    let boundary = "----reanalyze-test-boundary";
+    let payload = build_multipart_upload(boundary, "Reanalyze Artist - Groovy Track.wav", &wav);
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/tracks/upload")
+                .header(HOST, "127.0.0.1:3030")
+                .header(ORIGIN, "http://127.0.0.1:3030")
+                .header(
+                    CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={boundary}"),
+                )
+                .body(Body::from(payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::ACCEPTED);
+    let job_id = read_json(resp).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut track_id = None;
+    for _ in 0..80 {
+        let poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/jobs/{job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st = read_json(poll).await;
+        if st["status"] == "ready" {
+            track_id = st["track_id"].as_str().map(str::to_string);
+            break;
+        }
+        assert_ne!(st["status"], "error", "upload failed: {st}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let track_id = track_id.expect("initial upload should finish");
+
+    // 2. Favorite the track, then downgrade its on-disk analysis.json to an
+    // older schema version and stale model_used to simulate a v2 cache.
+    let fav_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/favorites")
+                .header(HOST, "127.0.0.1:3030")
+                .header(ORIGIN, "http://127.0.0.1:3030")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "track_id": track_id,
+                        "title": "Groovy Track",
+                        "artist": "Reanalyze Artist"
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fav_resp.status(), StatusCode::OK);
+
+    let analysis_path = tmp
+        .path()
+        .join("cache")
+        .join(&track_id)
+        .join("analysis.json");
+    let mut old_doc: AnalysisDocument =
+        serde_json::from_slice(&fs::read(&analysis_path).unwrap()).unwrap();
+    old_doc.schema_version = ANALYSIS_SCHEMA_VERSION - 1;
+    old_doc.model_used = "gemini-4-neon-low".to_string();
+    old_doc.sections.clear();
+    fs::write(&analysis_path, serde_json::to_vec_pretty(&old_doc).unwrap()).unwrap();
+
+    // GET /api/favorites should flag needs_reanalysis=true so clicking the
+    // local favorite upgrades it automatically instead of failing.
+    let favs_before = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/favorites")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let favs_json = read_json(favs_before).await;
+    assert_eq!(favs_json[0]["cached"], false);
+    assert_eq!(favs_json[0]["needs_reanalysis"], true);
+
+    // 3. POST /api/tracks/:track_id/reanalyze re-runs Gemini against the saved
+    // bars, upgrades schema_version, and restores populated sections.
+    let reanalyze_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/tracks/{track_id}/reanalyze"))
+                .header(HOST, "127.0.0.1:3030")
+                .header(ORIGIN, "http://127.0.0.1:3030")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reanalyze_resp.status(), StatusCode::ACCEPTED);
+    let re_job_id = read_json(reanalyze_resp).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut re_ready = false;
+    for _ in 0..80 {
+        let poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/jobs/{re_job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st = read_json(poll).await;
+        if st["status"] == "ready" {
+            re_ready = true;
+            break;
+        }
+        assert_ne!(st["status"], "error", "reanalyze failed: {st}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(re_ready, "reanalyze job should finish");
+
+    let refreshed_doc: AnalysisDocument =
+        serde_json::from_slice(&fs::read(&analysis_path).unwrap()).unwrap();
+    assert_eq!(refreshed_doc.schema_version, ANALYSIS_SCHEMA_VERSION);
+    assert_eq!(refreshed_doc.model_used, "mock-gemini");
+    assert_eq!(refreshed_doc.sections.len(), 2);
+
+    // Favorite now reports cached=true and needs_reanalysis=false.
+    let favs_after = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/favorites")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let favs_after_json = read_json(favs_after).await;
+    assert_eq!(favs_after_json[0]["cached"], true);
+    assert_eq!(favs_after_json[0]["needs_reanalysis"], false);
+
+    // 4. Unknown track ID returns 404 TRACK_NOT_FOUND.
+    let unknown_id = "f".repeat(64);
+    let not_found = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/tracks/{unknown_id}/reanalyze"))
+                .header(HOST, "127.0.0.1:3030")
+                .header(ORIGIN, "http://127.0.0.1:3030")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+    assert_eq!(read_json(not_found).await["code"], "TRACK_NOT_FOUND");
+
+    // 5. Ephemeral URL track with expired audio and no source_url returns 409.
+    let mut eph_doc = refreshed_doc;
+    let eph_id = "e".repeat(64);
+    eph_doc.track_id = eph_id.clone();
+    eph_doc.ephemeral_audio = true;
+    let eph_dir = tmp.path().join("cache").join(&eph_id);
+    fs::create_dir_all(&eph_dir).unwrap();
+    fs::write(
+        eph_dir.join("analysis.json"),
+        serde_json::to_vec_pretty(&eph_doc).unwrap(),
+    )
+    .unwrap();
+    let conflict = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/tracks/{eph_id}/reanalyze"))
+                .header(HOST, "127.0.0.1:3030")
+                .header(ORIGIN, "http://127.0.0.1:3030")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(read_json(conflict).await["code"], "AUDIO_UNAVAILABLE");
+}

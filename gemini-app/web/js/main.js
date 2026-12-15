@@ -22,10 +22,28 @@ import {InfiniteJukeboxViz} from './viz.js';
 /** Polling cadence for active server analysis jobs in milliseconds. */
 const JOB_POLL_INTERVAL_MS = 600;
 
-/** LocalStorage preference keys. */
-const PREF_BG_MODE = 'remixatron.bgMode';
-const PREF_REMIX_STYLE = 'remixatron.remixStyle';
-const PREF_REMIX_VARIETY = 'remixatron.remixVariety';
+/** Browser-local per-song gear settings key (never stored on the server). */
+const PREF_TRACK_SETTINGS_MAP = 'remixatron.trackSettings.v1';
+
+/** Legacy global localStorage keys cleared so settings never bleed tracks. */
+const LEGACY_GLOBAL_PREF_KEYS = [
+  'remixatron.bgMode',
+  'remixatron.remixStyle',
+  'remixatron.remixVariety',
+];
+
+/** Maximum number of per-song setting entries kept in localStorage (LRU). */
+const MAX_SAVED_TRACK_SETTINGS = 500;
+
+/** Allowed background mode values. */
+const VALID_BG_MODES = new Set(['none', 'fog', 'mist', 'lava']);
+
+/** Default gear settings applied to every track until customized locally. */
+export const DEFAULT_TRACK_SETTINGS = Object.freeze({
+  bgMode: 'none',
+  remixStyle: 'loose',
+  remixVariety: 'balanced',
+});
 
 /** Human-readable hints for Remix Style setting. */
 const STYLE_HINTS = {
@@ -34,30 +52,153 @@ const STYLE_HINTS = {
 };
 
 /**
- * Safely reads a string value from `localStorage` with fallback.
+ * Validates and normalizes a raw per-song settings object against allowed
+ * values, falling back to `DEFAULT_TRACK_SETTINGS` for missing/invalid fields.
  *
- * @param {string} key Storage key.
- * @param {string} fallback Default value when missing or blocked.
- * @return {string} Persisted value or fallback.
+ * @param {?Object|undefined} raw Unvalidated settings object.
+ * @return {{bgMode: string, remixStyle: string, remixVariety: string}}
+ *     Normalized settings bundle.
  */
-function loadPref(key, fallback) {
+export function sanitizeTrackSettings(raw) {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const bgMode = VALID_BG_MODES.has(src.bgMode) ?
+      src.bgMode :
+      DEFAULT_TRACK_SETTINGS.bgMode;
+  const remixStyle = src.remixStyle === 'strict' ?
+      'strict' :
+      DEFAULT_TRACK_SETTINGS.remixStyle;
+  const remixVariety = src.remixVariety in REMIX_VARIETY_PRESETS ?
+      src.remixVariety :
+      DEFAULT_TRACK_SETTINGS.remixVariety;
+  return {bgMode, remixStyle, remixVariety};
+}
+
+/**
+ * Resolves the browser `localStorage` object when available.
+ *
+ * @param {?Storage=} optStorage Optional injected Storage for testing.
+ * @return {?Storage} Storage instance or null when unavailable.
+ */
+function resolveStorage(optStorage) {
+  if (optStorage) {
+    return optStorage;
+  }
   try {
-    const val = window.localStorage.getItem(key);
-    return val || fallback;
+    return typeof window !== 'undefined' ? window.localStorage : null;
   } catch {
-    return fallback;
+    return null;
   }
 }
 
 /**
- * Safely writes a string preference to `localStorage`.
+ * Removes legacy global preference keys so older browser sessions do not leave
+ * stale global overrides behind.
  *
- * @param {string} key Storage key.
- * @param {string} value Value to persist.
+ * @param {?Storage=} optStorage Optional injected Storage for testing.
  */
-function savePref(key, value) {
+function clearLegacyGlobalPrefs(optStorage) {
+  const storage = resolveStorage(optStorage);
+  if (!storage) {
+    return;
+  }
+  for (const key of LEGACY_GLOBAL_PREF_KEYS) {
+    try {
+      storage.removeItem(key);
+    } catch {
+      // Ignore private-browsing or quota storage failures.
+    }
+  }
+}
+
+/**
+ * Loads browser-local gear settings saved for `trackId`, returning clean
+ * defaults whenever that specific song has not been customized on this device.
+ *
+ * @param {?string} trackId Canonical 64-hex SHA-256 track ID.
+ * @param {?Storage=} optStorage Optional injected Storage for testing.
+ * @return {{bgMode: string, remixStyle: string, remixVariety: string}}
+ *     Track-scoped settings or defaults.
+ */
+export function loadTrackSettings(trackId, optStorage) {
+  if (!trackId) {
+    return {...DEFAULT_TRACK_SETTINGS};
+  }
+  const storage = resolveStorage(optStorage);
+  if (!storage) {
+    return {...DEFAULT_TRACK_SETTINGS};
+  }
   try {
-    window.localStorage.setItem(key, value);
+    const raw = storage.getItem(PREF_TRACK_SETTINGS_MAP);
+    if (!raw) {
+      return {...DEFAULT_TRACK_SETTINGS};
+    }
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || !(trackId in parsed)) {
+      return {...DEFAULT_TRACK_SETTINGS};
+    }
+    return sanitizeTrackSettings(parsed[trackId]);
+  } catch {
+    return {...DEFAULT_TRACK_SETTINGS};
+  }
+}
+
+/**
+ * Saves browser-local gear settings for a single `trackId`, pruning the entry
+ * when all values match defaults and capping total stored entries via LRU.
+ *
+ * @param {string} trackId Canonical 64-hex SHA-256 track ID.
+ * @param {!Object} settings Settings object `{bgMode, remixStyle,
+ *     remixVariety}`.
+ * @param {?Storage=} optStorage Optional injected Storage for testing.
+ */
+export function saveTrackSettings(trackId, settings, optStorage) {
+  if (!trackId) {
+    return;
+  }
+  const storage = resolveStorage(optStorage);
+  if (!storage) {
+    return;
+  }
+  const clean = sanitizeTrackSettings(settings);
+  const isDefault =
+      clean.bgMode === DEFAULT_TRACK_SETTINGS.bgMode &&
+      clean.remixStyle === DEFAULT_TRACK_SETTINGS.remixStyle &&
+      clean.remixVariety === DEFAULT_TRACK_SETTINGS.remixVariety;
+
+  try {
+    let map = {};
+    const existing = storage.getItem(PREF_TRACK_SETTINGS_MAP);
+    if (existing) {
+      const parsed = JSON.parse(existing);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        map = parsed;
+      }
+    }
+
+    if (isDefault) {
+      delete map[trackId];
+    } else {
+      map[trackId] = {
+        ...clean,
+        updatedAt: Date.now(),
+      };
+      // Evict oldest entries when the map exceeds MAX_SAVED_TRACK_SETTINGS so
+      // localStorage remains compact over long-term use.
+      const keys = Object.keys(map);
+      if (keys.length > MAX_SAVED_TRACK_SETTINGS) {
+        keys.sort((a, b) => {
+          const ta = Number(map[a] && map[a].updatedAt) || 0;
+          const tb = Number(map[b] && map[b].updatedAt) || 0;
+          return ta - tb;
+        });
+        const excess = keys.length - MAX_SAVED_TRACK_SETTINGS;
+        for (let i = 0; i < excess; i++) {
+          delete map[keys[i]];
+        }
+      }
+    }
+
+    storage.setItem(PREF_TRACK_SETTINGS_MAP, JSON.stringify(map));
   } catch {
     // Ignore storage quota or private-browsing failures.
   }
@@ -155,6 +296,9 @@ class RemixatronApp {
       settingsBtn: document.getElementById('settings-btn'),
       settingsPopover: document.getElementById('settings-popover'),
       remixStyleHint: document.getElementById('remix-style-hint'),
+      reanalyzeBtn: document.getElementById('reanalyze-btn'),
+      reanalyzeBtnLabel: document.getElementById('reanalyze-btn-label'),
+      trackModelHint: document.getElementById('track-model-hint'),
       undoToast: document.getElementById('undo-toast'),
       toastMessage: document.getElementById('toast-message'),
       toastUndoBtn: document.getElementById('toast-undo-btn'),
@@ -173,6 +317,21 @@ class RemixatronApp {
 
     /** @private {?string} Currently polling job ID (if any). */
     this.activeJobId_ = null;
+
+    /** @private {?AbortController} Controller for background re-analysis. */
+    this.reanalyzeController_ = null;
+
+    /** @private {?string} Active background Gemini re-analysis job ID. */
+    this.reanalyzeJobId_ = null;
+
+    /** @private {?string} Track ID currently undergoing live re-analysis. */
+    this.reanalyzeTrackId_ = null;
+
+    /** @private {?string} Progress message during live re-analysis. */
+    this.reanalyzeStatusText_ = null;
+
+    /** @private {boolean} Whether the track just hot-swapped sections. */
+    this.reanalyzeJustUpdated_ = false;
 
     /** @private {?Object} Loaded track state for style toggle & favorites. */
     this.currentTrack_ = null;
@@ -204,21 +363,22 @@ class RemixatronApp {
     /** @private {number} Last audible beat index forwarded to `viz.onBeat`. */
     this.lastRenderedBeat_ = -1;
 
+    /** @private {?string} Last status text written to `#status-msg`. */
+    this.lastStatusText_ = null;
+
+    /** @private {?boolean} Last play/pause boolean handled by UI chrome. */
+    this.lastKnownPlaying_ = null;
+
+    clearLegacyGlobalPrefs();
+
     /** @private {'none'|'fog'|'mist'|'lava'} */
-    this.bgMode_ = loadPref(PREF_BG_MODE, 'none');
+    this.bgMode_ = DEFAULT_TRACK_SETTINGS.bgMode;
 
     /** @private {'loose'|'strict'} */
-    this.remixStyle_ = loadPref(PREF_REMIX_STYLE, 'loose');
+    this.remixStyle_ = DEFAULT_TRACK_SETTINGS.remixStyle;
 
     /** @private {'infrequent'|'balanced'|'often'} */
-    this.remixVariety_ = loadPref(PREF_REMIX_VARIETY, 'balanced');
-
-    if (!(this.remixVariety_ in REMIX_VARIETY_PRESETS)) {
-      this.remixVariety_ = 'balanced';
-    }
-    if (this.remixStyle_ !== 'strict') {
-      this.remixStyle_ = 'loose';
-    }
+    this.remixVariety_ = DEFAULT_TRACK_SETTINGS.remixVariety;
 
     /** @private @const {!RemixAudioPlayer} */
     this.player_ = new RemixAudioPlayer({
@@ -380,6 +540,8 @@ class RemixatronApp {
         this.setRemixStyle_(btn.dataset.remixStyle);
       } else if (btn.dataset.remixVariety) {
         this.setRemixVariety_(btn.dataset.remixVariety);
+      } else if (btn.id === 'reanalyze-btn') {
+        this.handleReanalyzeClick_();
       }
     });
 
@@ -440,6 +602,7 @@ class RemixatronApp {
    * @return {{sessionId: number, signal: !AbortSignal}} Active session token.
    */
   beginSession_() {
+    this.cancelBackgroundReanalyze_();
     this.activeSessionId_ += 1;
     if (this.abortController_) {
       this.abortController_.abort();
@@ -615,6 +778,42 @@ class RemixatronApp {
       return;
     }
 
+    // Schema-upgrade path: local favorite audio is still cached on disk, but
+    // its saved analysis.json is from an older schema version. Re-run Gemini
+    // against the cached beat grid automatically so favorites stay seamless.
+    if (fav.needs_reanalysis) {
+      this.enterLoadingView_(display, 'Upgrading song map with Gemini...');
+      try {
+        const resp = await fetch(
+            `/api/tracks/${encodeURIComponent(fav.track_id)}/reanalyze`, {
+              method: 'POST',
+              headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({}),
+              signal,
+            });
+        if (sessionId !== this.activeSessionId_) {
+          return;
+        }
+        if (!resp.ok) {
+          throw new Error(await readApiError(resp));
+        }
+        const data = await resp.json();
+        if (sessionId !== this.activeSessionId_) {
+          return;
+        }
+        await this.handleSubmitResult_(data, sessionId, signal, null);
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return;
+        }
+        if (sessionId === this.activeSessionId_) {
+          this.failLoading_(
+              err.message || 'Could not upgrade cached favorite.');
+        }
+      }
+      return;
+    }
+
     // URL-based favorites intentionally never store copyrighted audio on disk.
     // Re-submit the URL so the server fetches fresh ephemeral audio while
     // reusing the saved BeatThis + Gemini section map.
@@ -722,7 +921,7 @@ class RemixatronApp {
         this.dom_.progressBarFill.style.width = `${pct}%`;
       }
       if (job.message) {
-        this.dom_.statusMsg.textContent = job.message;
+        this.setStatusText_(job.message);
       }
 
       if (job.status === 'ready' && job.track_id) {
@@ -771,7 +970,7 @@ class RemixatronApp {
     if (sessionId !== this.activeSessionId_ || signal.aborted) {
       return;
     }
-    this.dom_.statusMsg.textContent = 'Preparing audio playback...';
+    this.setStatusText_('Preparing audio playback...');
     this.dom_.progressBarFill.style.width = '92%';
 
     // Fetch the beat/section JSON and raw audio bytes in parallel to minimize
@@ -828,7 +1027,12 @@ class RemixatronApp {
     const fadeHorizonSec = detectFadeOutTime(
         snapped.beats, channelData, audioBuffer.sampleRate, durationSec);
 
-    // Build the client-side jump graph using the user's Loose/Strict setting.
+    // Restore per-song local gear settings for this specific track (or clean
+    // defaults if this song has never been customized on this browser).
+    const resolvedTrackId = analysis.track_id || trackId;
+    this.applyTrackSettings_(loadTrackSettings(resolvedTrackId));
+
+    // Build the client-side jump graph using this track's Loose/Strict mode.
     const strictBeatLock = this.remixStyle_ === 'strict';
     const graph = buildJumpGraph(
         snapped.beats,
@@ -840,13 +1044,14 @@ class RemixatronApp {
           acousticFeatures: snapped.acousticFeatures,
         });
 
-    // Save the analyzed track bundle so toggling Loose/Strict later can
-    // rebuild jumps instantly without re-downloading audio.
+    // Save the analyzed track bundle so toggling Loose/Strict or hot-swapping
+    // Gemini sections can rebuild jumps live without re-downloading audio.
     this.currentTrack_ = {
-      trackId: analysis.track_id || trackId,
+      trackId: resolvedTrackId,
       title: analysis.title || 'Untitled Track',
       artist: analysis.artist || 'Unknown Artist',
       sourceUrl: sourceUrl || null,
+      modelUsed: analysis.model_used || '',
       hasArt: Boolean(analysis.has_art),
       durationSec,
       fadeHorizonSec,
@@ -856,6 +1061,8 @@ class RemixatronApp {
       acousticFeatures: snapped.acousticFeatures,
       loopGuardBeatIndex: graph.loopGuardBeatIndex,
     };
+    this.reanalyzeJustUpdated_ = false;
+    this.applySettingsUi_();
 
     const displayTitle = formatTrackDisplay(
         this.currentTrack_.title, this.currentTrack_.artist);
@@ -869,8 +1076,7 @@ class RemixatronApp {
 
     const vizPayload = buildVizPayload(
         snapped.beats, snapped.sections, durationSec);
-    this.viz_.setData(vizPayload);
-    this.viz_.setWaveformEnvelope(waveform);
+    this.viz_.setData(vizPayload, waveform);
     this.lastRenderedBeat_ = -1;
 
     this.player_.loadTrack(
@@ -897,7 +1103,7 @@ class RemixatronApp {
           this.player_.pause();
         }
         this.awaitingTapToPlay_ = true;
-        this.dom_.statusMsg.textContent = 'Ready - tap Play to start';
+        this.setStatusText_('Ready - tap Play to start');
         this.dom_.pauseBtn.classList.add('attention');
         this.syncPlayPauseIcons_(false);
         this.viz_.onBeat(snap.beatIndex, snap.sectionIndex, 0, snap.seqLen);
@@ -949,8 +1155,10 @@ class RemixatronApp {
   enterLoadingView_(title, status) {
     this.inPlayerView_ = true;
     this.currentTrack_ = null;
+    this.reanalyzeJustUpdated_ = false;
     this.player_.releaseAudio();
     this.viz_.clear();
+    this.applyTrackSettings_(DEFAULT_TRACK_SETTINGS);
     this.lastRenderedBeat_ = -1;
 
     // Blur focused inputs (e.g. URL input after Enter) so Space/J work.
@@ -964,7 +1172,7 @@ class RemixatronApp {
     this.dom_.progressBarFill.style.width = '8%';
     this.setAlbumArt_(null);
     this.setTrackTitle_(title);
-    this.dom_.statusMsg.textContent = status;
+    this.setStatusText_(status);
     this.updateFavoriteHeartUi_();
     this.syncPlayPauseIcons_(false);
   }
@@ -979,7 +1187,7 @@ class RemixatronApp {
   failLoading_(message) {
     this.dom_.floatingPlayer.classList.remove('loading');
     this.dom_.progressBarFill.style.width = '0%';
-    this.dom_.statusMsg.textContent = 'Analysis failed';
+    this.setStatusText_('Analysis failed');
     this.showError_(message);
   }
 
@@ -1007,10 +1215,12 @@ class RemixatronApp {
   returnToOnboarding_() {
     this.inPlayerView_ = false;
     this.currentTrack_ = null;
+    this.reanalyzeJustUpdated_ = false;
     this.awaitingTapToPlay_ = false;
     this.lastRenderedBeat_ = -1;
     this.player_.releaseAudio();
     this.viz_.clear();
+    this.applyTrackSettings_(DEFAULT_TRACK_SETTINGS);
 
     this.dom_.floatingPlayer.classList.remove('visible', 'loading');
     this.dom_.progressBarFill.style.width = '0%';
@@ -1080,15 +1290,21 @@ class RemixatronApp {
   }
 
   /**
-   * Syncs play/pause icon and visualizer play state when player state changes.
+   * Syncs play/pause icon and visualizer play state when playback actually
+   * transitions between playing and paused, skipping redundant pre-jump calls.
    *
    * @private
    * @param {{isPlaying: boolean}} state Player state summary.
    */
   handlePlayerState_(state) {
-    this.viz_.setPlaying(state.isPlaying);
-    this.syncPlayPauseIcons_(state.isPlaying);
-    if (state.isPlaying) {
+    const isPlaying = Boolean(state.isPlaying);
+    if (isPlaying === this.lastKnownPlaying_) {
+      return;
+    }
+    this.lastKnownPlaying_ = isPlaying;
+    this.viz_.setPlaying(isPlaying);
+    this.syncPlayPauseIcons_(isPlaying);
+    if (isPlaying) {
       this.awaitingTapToPlay_ = false;
       this.dom_.pauseBtn.classList.remove('attention');
     }
@@ -1098,25 +1314,47 @@ class RemixatronApp {
   }
 
   /**
-   * Runs the 60 FPS UI/overlay loop synchronized to `RemixAudioPlayer`.
+   * Runs the single unified `requestAnimationFrame` loop driving both the
+   * 60 FPS sync overlay (skipping idle paused frames) and 30 FPS backgrounds.
    *
    * @private
    */
   startUiLoop_() {
     const loop = (now) => {
-      if (!document.hidden && this.currentTrack_) {
-        const snap = this.player_.getSnapshot();
-        if (snap.beatIndex !== this.lastRenderedBeat_) {
-          this.lastRenderedBeat_ = snap.beatIndex;
-          this.viz_.onBeat(
-              snap.beatIndex, snap.sectionIndex, snap.seqPos, snap.seqLen);
-          this.updateLiveStatus_(snap);
+      if (!document.hidden) {
+        if (this.currentTrack_) {
+          const snap = this.player_.getSnapshot();
+          if (snap.beatIndex !== this.lastRenderedBeat_) {
+            this.lastRenderedBeat_ = snap.beatIndex;
+            this.viz_.onBeat(
+                snap.beatIndex, snap.sectionIndex, snap.seqPos, snap.seqLen);
+            this.updateLiveStatus_(snap);
+          }
+          if (snap.isPlaying || this.viz_.needsOverlayRender()) {
+            this.viz_.renderSyncOverlay(
+                now, this.player_.getCurrentAudioTime());
+          }
         }
-        this.viz_.renderSyncOverlay(now, this.player_.getCurrentAudioTime());
+        this.viz_.renderBackground(now);
       }
       requestAnimationFrame(loop);
     };
     requestAnimationFrame(loop);
+  }
+
+  /**
+   * Deduplicates writes to `#status-msg` so identical strings never invalidate
+   * layout or repaint inside the frosted `.floating-player` bar.
+   *
+   * @private
+   * @param {string} text Status message text.
+   */
+  setStatusText_(text) {
+    if (text === this.lastStatusText_) {
+      return;
+    }
+    this.lastStatusText_ = text;
+    this.dom_.statusMsg.textContent = text;
   }
 
   /**
@@ -1134,26 +1372,69 @@ class RemixatronApp {
     const bpm = Math.round(
         (beat && beat.localBpm) || this.currentTrack_.medianBpm || 0);
     const statePrefix = snap.isPlaying ? '' : 'Paused - ';
-    this.dom_.statusMsg.textContent = bpm > 0 ?
-        `${statePrefix}${secLabel}  •  ${bpm} BPM` :
-        `${statePrefix}${secLabel}`;
+    const reanalyzeSuffix = this.reanalyzeStatusText_ ?
+        '  •  Re-analyzing...' :
+        '';
+    const nextText = bpm > 0 ?
+        `${statePrefix}${secLabel}  •  ${bpm} BPM${reanalyzeSuffix}` :
+        `${statePrefix}${secLabel}${reanalyzeSuffix}`;
+    this.setStatusText_(nextText);
   }
 
   /**
-   * Updates the Background mode setting and persists to `localStorage`.
+   * Applies a track-scoped settings bundle to active state, visualizer,
+   * audio player, and Settings popover UI without writing to `localStorage`.
+   *
+   * @private
+   * @param {!Object} settings Settings object `{bgMode, remixStyle,
+   *     remixVariety}`.
+   */
+  applyTrackSettings_(settings) {
+    const clean = sanitizeTrackSettings(settings);
+    this.bgMode_ = clean.bgMode;
+    this.remixStyle_ = clean.remixStyle;
+    this.remixVariety_ = clean.remixVariety;
+    this.viz_.setVizMode(this.bgMode_);
+    this.player_.setJumpChance(REMIX_VARIETY_PRESETS[this.remixVariety_]);
+    this.applySettingsUi_();
+  }
+
+  /**
+   * Persists the active gear settings locally under the current track's ID so
+   * customizations apply only to this song on this browser.
+   *
+   * @private
+   */
+  persistCurrentTrackSettings_() {
+    if (!this.currentTrack_) {
+      return;
+    }
+    saveTrackSettings(this.currentTrack_.trackId, {
+      bgMode: this.bgMode_,
+      remixStyle: this.remixStyle_,
+      remixVariety: this.remixVariety_,
+    });
+  }
+
+  /**
+   * Updates the Background mode for the current track and saves it locally.
    *
    * @private
    * @param {string} mode `'none' | 'fog' | 'mist' | 'lava'`.
    */
   setBackgroundMode_(mode) {
+    if (!VALID_BG_MODES.has(mode)) {
+      return;
+    }
     this.bgMode_ = mode;
-    savePref(PREF_BG_MODE, mode);
     this.viz_.setVizMode(mode);
+    this.persistCurrentTrackSettings_();
     this.applySettingsUi_();
   }
 
   /**
-   * Updates the Remix Style setting (`loose` | `strict`) and rebuilds live.
+   * Updates the Remix Style (`loose` | `strict`) for the current track, saves
+   * it locally, and rebuilds the jump graph live.
    *
    * @private
    * @param {string} style Selected remix style.
@@ -1163,13 +1444,14 @@ class RemixatronApp {
       return;
     }
     this.remixStyle_ = style;
-    savePref(PREF_REMIX_STYLE, style);
+    this.persistCurrentTrackSettings_();
     this.applySettingsUi_();
     this.rebuildCurrentJumpGraph_();
   }
 
   /**
-   * Updates the Remix Variety preset (`infrequent` | `balanced` | `often`).
+   * Updates the Remix Variety preset (`infrequent` | `balanced` | `often`) for
+   * the current track and saves it locally.
    *
    * @private
    * @param {string} variety Selected variety key.
@@ -1179,9 +1461,298 @@ class RemixatronApp {
       return;
     }
     this.remixVariety_ = variety;
-    savePref(PREF_REMIX_VARIETY, variety);
     this.player_.setJumpChance(REMIX_VARIETY_PRESETS[variety]);
+    this.persistCurrentTrackSettings_();
     this.applySettingsUi_();
+  }
+
+  /**
+   * Cancels any in-flight background Gemini re-analysis job when the user
+   * stops playback or switches tracks.
+   *
+   * @private
+   */
+  cancelBackgroundReanalyze_() {
+    const jobToCancel = this.reanalyzeJobId_;
+    if (this.reanalyzeController_) {
+      this.reanalyzeController_.abort();
+      this.reanalyzeController_ = null;
+    }
+    this.reanalyzeJobId_ = null;
+    this.reanalyzeTrackId_ = null;
+    this.reanalyzeStatusText_ = null;
+    if (jobToCancel) {
+      fetch(`/api/jobs/${encodeURIComponent(jobToCancel)}`, {
+        method: 'DELETE',
+      }).catch(() => {});
+    }
+    this.updateReanalyzeUi_();
+  }
+
+  /**
+   * Triggers a background Gemini-only section re-analysis for the currently
+   * playing track, keeping audio playback running until the new section map is
+   * ready to hot-swap seamlessly.
+   *
+   * @private
+   */
+  async handleReanalyzeClick_() {
+    const track = this.currentTrack_;
+    if (!track || this.reanalyzeController_) {
+      return;
+    }
+    const targetSessionId = this.activeSessionId_;
+    const targetTrackId = track.trackId;
+    const controller = new AbortController();
+    const {signal} = controller;
+
+    this.reanalyzeController_ = controller;
+    this.reanalyzeTrackId_ = targetTrackId;
+    this.reanalyzeJustUpdated_ = false;
+    this.reanalyzeStatusText_ = 'Starting Gemini re-analysis...';
+    this.updateReanalyzeUi_();
+    this.updateLiveStatus_(this.player_.getSnapshot());
+
+    try {
+      const resp = await fetch(
+          `/api/tracks/${encodeURIComponent(targetTrackId)}/reanalyze`, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              source_url: track.sourceUrl || undefined,
+            }),
+            signal,
+          });
+      if (this.isStaleReanalyze_(targetSessionId, targetTrackId, signal)) {
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(await readApiError(resp));
+      }
+      const data = await resp.json();
+      if (this.isStaleReanalyze_(targetSessionId, targetTrackId, signal)) {
+        return;
+      }
+      if (!data || data.status !== 'queued' || !data.job_id) {
+        throw new Error('Unexpected response from server.');
+      }
+      this.reanalyzeJobId_ = data.job_id;
+      await this.pollBackgroundReanalyze_(
+          data.job_id, targetSessionId, targetTrackId, signal);
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        return;
+      }
+      if (!this.isStaleReanalyze_(targetSessionId, targetTrackId, signal)) {
+        this.showError_(
+            err.message || 'Could not re-analyze this track with Gemini.');
+      }
+    } finally {
+      if (this.reanalyzeController_ === controller) {
+        this.reanalyzeController_ = null;
+        this.reanalyzeJobId_ = null;
+        this.reanalyzeTrackId_ = null;
+        this.reanalyzeStatusText_ = null;
+        this.updateReanalyzeUi_();
+        if (this.currentTrack_) {
+          this.updateLiveStatus_(this.player_.getSnapshot());
+        }
+      }
+    }
+  }
+
+  /**
+   * Returns true if a background re-analysis callback no longer matches the
+   * active playback session or loaded track.
+   *
+   * @private
+   * @param {number} sessionId Session ID captured at start.
+   * @param {string} trackId Track ID captured at start.
+   * @param {!AbortSignal} signal Cancellation signal.
+   * @return {boolean} True when work should be discarded.
+   */
+  isStaleReanalyze_(sessionId, trackId, signal) {
+    return signal.aborted ||
+        sessionId !== this.activeSessionId_ ||
+        !this.currentTrack_ ||
+        this.currentTrack_.trackId !== trackId;
+  }
+
+  /**
+   * Polls a background Gemini re-analysis job until ready, then fetches and
+   * hot-swaps the updated section map without stopping playback.
+   *
+   * @private
+   * @param {string} jobId Active server re-analysis job ID.
+   * @param {number} sessionId Session ID captured at start.
+   * @param {string} trackId Track ID captured at start.
+   * @param {!AbortSignal} signal Cancellation signal.
+   */
+  async pollBackgroundReanalyze_(jobId, sessionId, trackId, signal) {
+    while (!this.isStaleReanalyze_(sessionId, trackId, signal)) {
+      const resp = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
+        cache: 'no-store',
+        signal,
+      });
+      if (this.isStaleReanalyze_(sessionId, trackId, signal)) {
+        return;
+      }
+      if (!resp.ok) {
+        throw new Error(await readApiError(resp));
+      }
+      const job = await resp.json();
+      if (this.isStaleReanalyze_(sessionId, trackId, signal)) {
+        return;
+      }
+
+      if (job.message) {
+        this.reanalyzeStatusText_ = job.message;
+        this.updateReanalyzeUi_();
+      }
+
+      if (job.status === 'ready') {
+        const analysisResp = await fetch(
+            `/api/tracks/${encodeURIComponent(trackId)}/analysis`, {
+              cache: 'no-store',
+              signal,
+            });
+        if (this.isStaleReanalyze_(sessionId, trackId, signal)) {
+          return;
+        }
+        if (!analysisResp.ok) {
+          throw new Error(await readApiError(analysisResp));
+        }
+        const updatedAnalysis = await analysisResp.json();
+        if (this.isStaleReanalyze_(sessionId, trackId, signal)) {
+          return;
+        }
+        this.applyUpdatedAnalysis_(updatedAnalysis);
+        return;
+      }
+      if (job.status === 'error') {
+        const msg = (job.error && job.error.message) ||
+            job.message ||
+            'Gemini re-analysis failed.';
+        throw new Error(msg);
+      }
+      if (job.status === 'cancelled') {
+        return;
+      }
+
+      await new Promise((resolve) => {
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(() => {
+          signal.removeEventListener('abort', onAbort);
+          resolve();
+        }, JOB_POLL_INTERVAL_MS);
+        signal.addEventListener('abort', onAbort, {once: true});
+      });
+    }
+  }
+
+  /**
+   * Hot-swaps a freshly re-mapped Gemini section analysis into the currently
+   * playing track without discarding decoded audio or stopping playback.
+   *
+   * @private
+   * @param {!Object} analysis Fresh `AnalysisDocument` JSON from the server.
+   */
+  applyUpdatedAnalysis_(analysis) {
+    const track = this.currentTrack_;
+    const audioBuffer = this.player_.getAudioBuffer();
+    if (!track || !audioBuffer) {
+      return;
+    }
+
+    const channelData = audioBuffer.getChannelData(0);
+    const durationSec = audioBuffer.duration;
+    const snapped = snapSectionsToDownbeats(
+        analysis.beats || [],
+        analysis.downbeats || [],
+        analysis.sections || [],
+        durationSec,
+        {
+          channelData,
+          sampleRate: audioBuffer.sampleRate,
+          bars: analysis.bars || [],
+          skipDownbeatNormalization: true,
+        });
+
+    const graph = buildJumpGraph(
+        snapped.beats,
+        snapped.sections,
+        durationSec,
+        track.fadeHorizonSec,
+        {
+          strictBeatLock: this.remixStyle_ === 'strict',
+          acousticFeatures: snapped.acousticFeatures,
+        });
+
+    track.modelUsed = analysis.model_used || track.modelUsed;
+    track.medianBpm = snapped.medianBpm;
+    track.beats = snapped.beats;
+    track.sections = snapped.sections;
+    track.acousticFeatures = snapped.acousticFeatures;
+    track.loopGuardBeatIndex = graph.loopGuardBeatIndex;
+    this.reanalyzeJustUpdated_ = true;
+
+    this.player_.updateBeatMap(snapped.beats, graph.loopGuardBeatIndex);
+    const vizPayload = buildVizPayload(
+        snapped.beats, snapped.sections, durationSec);
+    this.viz_.setData(vizPayload);
+
+    // Sync the active ring highlight, section pill, and status line right away
+    // even when playback is currently paused.
+    const snap = this.player_.getSnapshot();
+    this.lastRenderedBeat_ = snap.beatIndex;
+    this.viz_.onBeat(
+        snap.beatIndex, snap.sectionIndex, snap.seqPos, snap.seqLen);
+    this.viz_.renderSyncOverlay(
+        performance.now(), this.player_.getCurrentAudioTime());
+    this.updateLiveStatus_(snap);
+  }
+
+  /**
+   * Updates the Re-analyze button state and model caption inside the Settings
+   * popover.
+   *
+   * @private
+   */
+  updateReanalyzeUi_() {
+    const btn = this.dom_.reanalyzeBtn;
+    const label = this.dom_.reanalyzeBtnLabel;
+    const hint = this.dom_.trackModelHint;
+    if (!btn || !label || !hint) {
+      return;
+    }
+
+    const track = this.currentTrack_;
+    const isBusy = Boolean(this.reanalyzeController_);
+    btn.disabled = !track || isBusy;
+    btn.classList.toggle('busy', isBusy);
+
+    if (isBusy) {
+      label.textContent = 'Re-analyzing...';
+      hint.textContent = this.reanalyzeStatusText_ ||
+          'Re-mapping song structure with Gemini...';
+      return;
+    }
+
+    label.textContent = 'Re-analyze with Gemini';
+    if (!track) {
+      hint.textContent = 'Load a track to inspect or refresh its section map.';
+    } else if (this.reanalyzeJustUpdated_) {
+      hint.textContent = track.modelUsed ?
+          `Updated - mapped with ${track.modelUsed}` :
+          'Section map updated.';
+    } else if (track.modelUsed) {
+      hint.textContent = `Mapped with ${track.modelUsed}`;
+    } else {
+      hint.textContent = 'Re-runs Gemini section mapping while audio plays.';
+    }
   }
 
   /**
@@ -1208,6 +1779,7 @@ class RemixatronApp {
     }
     this.dom_.remixStyleHint.textContent =
         STYLE_HINTS[this.remixStyle_] || STYLE_HINTS.loose;
+    this.updateReanalyzeUi_();
   }
 
   /**
@@ -1716,11 +2288,13 @@ class RemixatronApp {
   }
 }
 
-document.addEventListener('DOMContentLoaded', () => {
-  new RemixatronApp();
-  // Register minimal Service Worker on secure origins (HTTPS / localhost) so
-  // Android Chrome enables full launcher PWA installation.
-  if ('serviceWorker' in navigator && window.isSecureContext) {
-    navigator.serviceWorker.register('/sw.js').catch(() => {});
-  }
-});
+if (typeof document !== 'undefined') {
+  document.addEventListener('DOMContentLoaded', () => {
+    new RemixatronApp();
+    // Register minimal Service Worker on secure origins (HTTPS / localhost) so
+    // Android Chrome enables full launcher PWA installation.
+    if ('serviceWorker' in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  });
+}

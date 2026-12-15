@@ -46,8 +46,8 @@ If you only drop MP3 or M4A files from your computer, you do not need any extra 
 
 When `remixatron-server` starts, it checks for Gemini automatically in this order:
 
-1. **Antigravity (`agy`) on your machine -** If `agy` is found in your `PATH` or `~/.local/bin`, Remixatron uses it automatically with `gemini-4-neon-low`. Make sure you have signed in to Antigravity on that computer at least once.
-2. **`GEMINI_API_KEY` environment variable -** If `agy` is not installed, Remixatron checks for `GEMINI_API_KEY` and calls the Gemini REST API directly with `gemini-4-neon` (low thinking). Your API key stays strictly in server memory; it is never written to disk and never sent to any browser.
+1. **Antigravity (`agy`) on your machine -** If `agy` is found in your `PATH` or `~/.local/bin`, Remixatron uses it automatically with `gemini-4-neon-medium`. Make sure you have signed in to Antigravity on that computer at least once.
+2. **`GEMINI_API_KEY` environment variable -** If `agy` is not installed, Remixatron checks for `GEMINI_API_KEY` and calls the Gemini REST API directly with `gemini-4-neon` (medium thinking). Your API key stays strictly in server memory; it is never written to disk and never sent to any browser.
 
 To run with an API key fallback on macOS or Linux:
 
@@ -80,7 +80,7 @@ On Windows PowerShell, run `.\remixatron-server.exe`. You will see a short start
 ONNX Runtime : ./libs/linux/libonnxruntime.so
 ONNX Models  : ./models
 Data Cache   : /home/you/.local/share/remixatron-v4
-Gemini Mode  : agy (gemini-4-neon-low)
+Gemini Mode  : agy (gemini-4-neon-medium)
 Serving Remixatron V4 at http://0.0.0.0:3030/
 ```
 
@@ -103,7 +103,7 @@ Remixatron watches that folder automatically. Whenever you drop a new audio file
 | `--models-dir <PATH>` | Auto-detected | Folder holding `MelSpectrogram_Ultimate.onnx` and `BeatThis_small0.onnx`. |
 | `--ort-lib <PATH>` | Auto-detected | Explicit path to `libonnxruntime.so`, `libonnxruntime.dylib`, or `onnxruntime.dll`. |
 | `--backend <MODE>` | `auto` | Choose `auto` (prefer `agy`, then `GEMINI_API_KEY`), `agy`, or `api`. |
-| `--model <ID>` | `gemini-4-neon-low` (`agy`) or `gemini-4-neon` (`api`) | Override the Gemini model ID (for example, `gemini-4-carbon` for lower-cost REST runs). |
+| `--model <ID>` | `gemini-4-neon-medium` (`agy`) or `gemini-4-neon` (`api`) | Override the Gemini model ID (for example, `gemini-4-carbon` for lower-cost REST runs). |
 | `--ytdlp-cookies <BROWSER>` | *(off)* | Optional browser profile name (such as `chrome` or `firefox`) passed to `yt-dlp --cookies-from-browser` for sites that require sign-in. |
 | `--max-cache-gb <GB>` | `10` | Maximum disk space (in GiB) kept for non-favorited cached tracks. Favorites are pinned and never evicted. |
 | `--max-duration-sec <SEC>` | `1200` | Maximum allowed song length in seconds (default 20 minutes). |
@@ -163,11 +163,12 @@ The pill-shaped bar at the bottom of the screen gives you playback and visual co
 
 ![Settings popover with Fog background active](docs/images/settings-popover.png)
 
-All three settings take effect immediately without stopping the music and are remembered in your browser's `localStorage`:
+All three playback and visual settings take effect immediately without stopping the music and are saved **per song** in your browser's `localStorage` (never on the server, so each listener and device keeps its own per-song tweaks and settings from one song never carry over to the next):
 
-- **Background -** Pick **None** (pure black, lowest battery use), **Fog** (slow-drifting audio-reactive color clouds), **Mist** (soft blooming bursts on each beat), or **Lava Lamp** (glowing buoyant orbs spawned every four beats).
+- **Background -** Pick **None** (default - pure black, lowest battery use), **Fog** (slow-drifting audio-reactive color clouds), **Mist** (soft blooming bursts on each beat), or **Lava Lamp** (glowing buoyant orbs spawned every four beats).
 - **Remix Style -** **Loose** (default) allows matching-section jumps, 4-bar groove loops inside instrumental vamps, and clean section-end transitions so the song weaves freely between parts. **Strict** restricts jumps to exact twin beats between matching musical sections (for example, Beat 13 of Verse 1 jumping only to Beat 14 of Verse 2).
-- **Remix Variety -** Controls how long Remixatron stays in one stretch before jumping: **Infrequent** plays longer phrases, **Balanced** mixes medium phrases, and **Often** jumps frequently for a livelier remix.
+- **Remix Variety -** Controls how long Remixatron stays in one stretch before jumping: **Infrequent** plays longer phrases, **Balanced** (default) mixes medium phrases, and **Often** jumps frequently for a livelier remix.
+- **Song Map (`Re-analyze with Gemini`) -** Shows which Gemini model mapped the current track and lets you re-run Gemini section mapping on demand while the current remix keeps playing uninterrupted. Because BeatThis's beat grid is reused from cache, the server only re-runs Gemini and hot-swaps the updated section map and jump arcs as soon as it finishes.
 
 ### Keyboard shortcuts
 

@@ -361,6 +361,245 @@ impl JobManager {
         Ok(TrackSubmitResult::Queued { job_id })
     }
 
+    /// Queues a Gemini-only section re-analysis for an already-analyzed track.
+    ///
+    /// Reuses the cached BeatThis `beats`, `downbeats`, and `bars` table from
+    /// `analysis.json` so re-mapping skips audio decoding and ONNX beat
+    /// tracking. For URL-sourced tracks whose short-lived ephemeral audio has
+    /// expired, accepts an optional validated `source_url` so the worker can
+    /// temporarily re-fetch audio for Gemini without storing it in `cache/`.
+    pub async fn submit_reanalyze(
+        self: &Arc<Self>,
+        track_id: String,
+        source_url: Option<String>,
+    ) -> Result<TrackSubmitResult, (axum::http::StatusCode, ApiErrorBody)> {
+        if matches!(self.gemini, GeminiBackend::None) {
+            return Err(gemini_not_configured_err());
+        }
+
+        let existing_doc = self.cache.load_analysis(&track_id).map_err(|_| {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                ApiErrorBody {
+                    code: "TRACK_NOT_FOUND".to_string(),
+                    message: "Cached track analysis was not found.".to_string(),
+                },
+            )
+        })?;
+
+        if existing_doc.bars.is_empty() {
+            return Err((
+                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                ApiErrorBody {
+                    code: "INVALID_ANALYSIS".to_string(),
+                    message: "Saved beat grid is empty; please reload the track.".to_string(),
+                },
+            ));
+        }
+
+        // Verify audio is reachable now (either local cache or active ephemeral
+        // download) or can be re-fetched transiently from source_url.
+        let has_audio_now = self.cache.audio_path(&track_id).is_ok();
+        if !has_audio_now && source_url.is_none() {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                ApiErrorBody {
+                    code: "AUDIO_UNAVAILABLE".to_string(),
+                    message: "Session audio for this URL track has expired. Please reload the URL to re-analyze."
+                        .to_string(),
+                },
+            ));
+        }
+
+        let (job_id, job_cancel) = {
+            let mut guard = self.jobs.lock().await;
+            prune_expired_jobs(&mut guard);
+            if let Some(existing) = find_active_by_track(&guard, &track_id) {
+                return Ok(TrackSubmitResult::Queued { job_id: existing });
+            }
+            if active_job_count(&guard) >= MAX_ACTIVE_JOBS {
+                return Err(queue_full_err());
+            }
+            let job_id = Uuid::new_v4().to_string();
+            let cancel = self.root_cancel.child_token();
+            let mut state = initial_job_state(&job_id, "Queued to re-map sections with Gemini...");
+            let art_url = existing_doc
+                .has_art
+                .then(|| format!("/api/tracks/{track_id}/art"));
+            state.metadata = Some(JobMetadata {
+                title: existing_doc.title.clone(),
+                artist: existing_doc.artist.clone(),
+                art_url,
+            });
+            guard.insert(
+                job_id.clone(),
+                JobRecord {
+                    state,
+                    cancel: cancel.clone(),
+                    canonical_url: None,
+                    track_id_alias: Some(track_id.clone()),
+                    temp_art: None,
+                    finished_at: None,
+                    _staging_guard: None,
+                },
+            );
+            (job_id, cancel)
+        };
+
+        let task_guard = self.track_task();
+        let mgr = Arc::clone(self);
+        let jid = job_id.clone();
+        tokio::spawn(async move {
+            let _guard = task_guard;
+            mgr.run_reanalyze_job(jid, track_id, existing_doc, source_url, job_cancel)
+                .await;
+        });
+
+        Ok(TrackSubmitResult::Queued { job_id })
+    }
+
+    /// Background worker for `POST /api/tracks/:track_id/reanalyze`.
+    ///
+    /// Runs only Gemini section mapping against the existing cached BeatThis
+    /// bar grid and atomically replaces `analysis.json` on completion.
+    async fn run_reanalyze_job(
+        self: Arc<Self>,
+        job_id: String,
+        track_id: String,
+        existing_doc: AnalysisDocument,
+        source_url: Option<String>,
+        cancel: CancellationToken,
+    ) {
+        let Ok(_permit) = acquire_permit_or_cancel(&self.analysis_sem, &cancel).await else {
+            self.mark_cancelled(&job_id).await;
+            return;
+        };
+
+        if cancel.is_cancelled() {
+            self.mark_cancelled(&job_id).await;
+            return;
+        }
+
+        // Prefer already-available local or ephemeral audio; only re-download
+        // into a temporary staging dir when a URL track's ephemeral file has
+        // expired after its 2-minute TTL.
+        let (listen_path, listen_ext) = match self.cache.audio_path(&track_id) {
+            Ok(path) => {
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| existing_doc.audio_ext.clone());
+                (path, ext)
+            }
+            Err(_) => {
+                let Some(raw_url) = source_url else {
+                    self.mark_error(
+                        &job_id,
+                        "AUDIO_UNAVAILABLE",
+                        "Session audio for this URL track has expired. Please reload the URL to re-analyze."
+                            .to_string(),
+                    )
+                    .await;
+                    return;
+                };
+
+                let staging = match tempfile::tempdir_in(self.cache.tmp_dir()) {
+                    Ok(d) => Arc::new(d),
+                    Err(e) => {
+                        self.mark_error(&job_id, "INTERNAL_ERROR", format!("Temp dir failed: {e}"))
+                            .await;
+                        return;
+                    }
+                };
+                self.attach_staging(&job_id, Arc::clone(&staging)).await;
+                self.update_progress(
+                    &job_id,
+                    "downloading",
+                    "Fetching fresh audio for Gemini...",
+                    0.25,
+                )
+                .await;
+
+                let dl_path = match download_audio_only(
+                    &raw_url,
+                    staging.path(),
+                    self.config.max_duration_sec,
+                    self.config.ytdlp_cookies.as_deref(),
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.fail_from_error(&job_id, err).await;
+                        return;
+                    }
+                };
+                let ext = dl_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_else(|| "m4a".to_string());
+                (dl_path, ext)
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.mark_cancelled(&job_id).await;
+            return;
+        }
+
+        self.update_progress(
+            &job_id,
+            "mapping_sections",
+            "Re-mapping song structure with Gemini...",
+            0.55,
+        )
+        .await;
+
+        let tmp_root = self.cache.tmp_dir();
+        let gem_res = match self
+            .gemini
+            .map_sections(
+                &listen_path,
+                &listen_ext,
+                &existing_doc.bars,
+                existing_doc.duration_sec,
+                &tmp_root,
+                &cancel,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                self.fail_from_error(&job_id, err).await;
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.mark_cancelled(&job_id).await;
+            return;
+        }
+
+        let updated_doc = AnalysisDocument {
+            schema_version: ANALYSIS_SCHEMA_VERSION,
+            backend: gem_res.backend_name,
+            model_used: gem_res.model_used,
+            sections: gem_res.sections,
+            ..existing_doc
+        };
+
+        if let Err(err) = self.cache.update_analysis(&updated_doc).await {
+            self.mark_error(&job_id, "CACHE_WRITE_FAILED", err.to_string())
+                .await;
+            return;
+        }
+
+        self.mark_ready(&job_id, track_id).await;
+    }
+
     /// Background worker for `POST /api/tracks/url`.
     ///
     /// When a saved beat/section map already exists for `raw_url`, downloads

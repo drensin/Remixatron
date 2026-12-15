@@ -26,10 +26,10 @@ use crate::gemini::ResolvedSection;
 
 /// Current on-disk `analysis.json` schema version.
 ///
-/// Bumped to `2` when section mapping upgraded to `gemini-4-neon-low` with
-/// timestamp-locked bar alignment so earlier `gemini-4-carbon-low` caches
-/// cleanly re-analyze on next load.
-pub const ANALYSIS_SCHEMA_VERSION: u32 = 2;
+/// Bumped to `3` when default section mapping upgraded from `gemini-4-neon-low`
+/// to `gemini-4-neon-medium` so previously cached songs automatically
+/// re-analyze with the stronger model on next load.
+pub const ANALYSIS_SCHEMA_VERSION: u32 = 3;
 
 /// Maximum number of Favorites stored in `favorites.json`.
 const MAX_FAVORITES: usize = 2_000;
@@ -114,8 +114,13 @@ pub struct FavoriteWithStatus {
     /// Original URL if imported from the web.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_url: Option<String>,
-    /// True if `analysis.json` and audio currently exist in disk cache.
+    /// True if current-schema `analysis.json` and audio exist in disk cache.
     pub cached: bool,
+    /// True if a local favorite's audio and prior analysis still exist on disk
+    /// (for example after a schema version bump) so it can be re-analyzed with
+    /// Gemini automatically without re-uploading the audio file.
+    #[serde(default)]
+    pub needs_reanalysis: bool,
 }
 
 /// Validates that `track_id` is strictly a 64-character lowercase hex SHA-256.
@@ -363,6 +368,44 @@ impl CacheStore {
         hdr.schema_version == ANALYSIS_SCHEMA_VERSION
             && !hdr.ephemeral_audio
             && self.audio_path_for(track_id, &hdr.audio_ext).is_file()
+    }
+
+    /// Checks whether a local track's cached audio file and a readable
+    /// `analysis.json` exist on disk even if `schema_version` is older than
+    /// `ANALYSIS_SCHEMA_VERSION`.
+    ///
+    /// Used so local favorites created under an earlier schema version can be
+    /// upgraded automatically via Gemini re-analysis instead of failing.
+    pub fn has_reanalyzable_local_track(&self, track_id: &str) -> bool {
+        if !is_valid_track_id(track_id) {
+            return false;
+        }
+        let path = self.track_dir(track_id).join("analysis.json");
+        let Ok(bytes) = fs::read(&path) else {
+            return false;
+        };
+        let Ok(hdr) = serde_json::from_slice::<AnalysisHeader>(&bytes) else {
+            return false;
+        };
+        !hdr.ephemeral_audio && self.audio_path_for(track_id, &hdr.audio_ext).is_file()
+    }
+
+    /// Atomically replaces `analysis.json` for an already-cached track without
+    /// modifying its stored audio or cover art files.
+    pub async fn update_analysis(&self, doc: &AnalysisDocument) -> Result<()> {
+        if !is_valid_track_id(&doc.track_id) {
+            return Err(anyhow!("Invalid track_id in AnalysisDocument"));
+        }
+        let dir = self.track_dir(&doc.track_id);
+        let doc_clone = doc.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            fs::create_dir_all(&dir)?;
+            write_json_atomic(&dir.join("analysis.json"), &doc_clone)?;
+            Ok(())
+        })
+        .await
+        .context("Analysis update worker panicked")??;
+        Ok(())
     }
 
     /// Stores a freshly downloaded URL audio file in `<data_dir>/tmp/ephemeral`
@@ -824,13 +867,17 @@ impl CacheStore {
         self.read_favorites_unlocked()
             .into_iter()
             .map(|fav| {
-                let cached = fav.source_url.is_none() && self.has_complete_track(&fav.track_id);
+                let is_local = fav.source_url.is_none();
+                let cached = is_local && self.has_complete_track(&fav.track_id);
+                let needs_reanalysis =
+                    is_local && !cached && self.has_reanalyzable_local_track(&fav.track_id);
                 FavoriteWithStatus {
                     track_id: fav.track_id,
                     title: fav.title,
                     artist: fav.artist,
                     source_url: fav.source_url,
                     cached,
+                    needs_reanalysis,
                 }
             })
             .collect()

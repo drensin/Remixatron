@@ -22,13 +22,13 @@ use remixatron_server::jobs::{JobConfig, JobManager};
 use remixatron_server::library::MusicLibrary;
 
 /// Default model ID when using the local `agy` CLI backend.
-const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-low";
+const DEFAULT_AGY_MODEL: &str = "gemini-4-neon-medium";
 
 /// Default model ID when using the `GEMINI_API_KEY` REST fallback.
 const DEFAULT_API_MODEL: &str = "gemini-4-neon";
 
 /// Default thinking level when using the `GEMINI_API_KEY` REST fallback.
-const DEFAULT_API_THINKING: &str = "low";
+const DEFAULT_API_THINKING: &str = "medium";
 
 /// Section-mapping backend selection mode.
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -73,8 +73,8 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = BackendChoice::Auto)]
     backend: BackendChoice,
 
-    /// Optional Gemini model override (defaults: `gemini-4-neon-low` for agy,
-    /// `gemini-4-neon` for REST API).
+    /// Optional Gemini model override (defaults: `gemini-4-neon-medium` for
+    /// agy, `gemini-4-neon` with medium thinking for REST API).
     #[arg(long)]
     model: Option<String>,
 

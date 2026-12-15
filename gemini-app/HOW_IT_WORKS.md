@@ -40,8 +40,8 @@ Every server module lives under `src/`, and every browser file lives under `web/
 | `src/beat_tracker/post_processor.rs` | Picks discrete peaks from BeatThis logits and aligns every downbeat to its nearest beat timestamp. |
 | `src/beat_tracker/bars.rs` | Unifies mid-song 2x/0.5x tempo octave flips, removes Beat-3 half-bar artifacts with a 4-state Viterbi DP, and formats the bar table for Gemini. |
 | `src/gemini/mod.rs` | Owns the Backing-Bed prompt, both JSON schemas, listening audio preparation, retry handling, and bar-index-to-second resolution. |
-| `src/gemini/agy.rs` | Invokes the local headless `agy` CLI (`gemini-4-neon-low`) in a temp working directory and parses its structured JSON output. |
-| `src/gemini/rest.rs` | Direct Gemini REST v1beta fallback using `GEMINI_API_KEY` from the environment with inline base64 audio and `thinkingLevel: low`. |
+| `src/gemini/agy.rs` | Invokes the local headless `agy` CLI (`gemini-4-neon-medium`) in a temp working directory and parses its structured JSON output. |
+| `src/gemini/rest.rs` | Direct Gemini REST v1beta fallback using `GEMINI_API_KEY` from the environment with inline base64 audio and `thinkingLevel: medium`. |
 
 ### Browser files (JavaScript, HTML, CSS)
 
@@ -151,9 +151,9 @@ The prompt (`build_backing_bed_prompt`) embeds the BeatThis bar table and gives 
 
 ### Dual backends and validation
 
-`src/gemini/agy.rs` runs the local `agy` CLI with `--model gemini-4-neon-low` and a strict lowercase JSON Schema (`--json-schema`), passing the listening audio via `--file`. When running with the `GEMINI_API_KEY` fallback, `src/gemini/rest.rs` posts inline base64 audio to the Gemini `v1beta` `generateContent` endpoint using `gemini-4-neon`, `thinkingLevel: low`, and an uppercase OpenAPI `responseSchema`.
+`src/gemini/agy.rs` runs the local `agy` CLI with `--model gemini-4-neon-medium` and a strict lowercase JSON Schema (`--json-schema`), passing the listening audio via `--file`. When running with the `GEMINI_API_KEY` fallback, `src/gemini/rest.rs` posts inline base64 audio to the Gemini `v1beta` `generateContent` endpoint using `gemini-4-neon`, `thinkingLevel: medium`, and an uppercase OpenAPI `responseSchema`.
 
-Whichever backend runs, `validate_and_resolve_sections` verifies that bar indices are valid integers within `0..=bars.len()`, sorts sections, resolves `startBar` and `endBar` into exact seconds from the BeatThis bar table, and retries once automatically if the model returns malformed JSON or invalid ranges. The resulting `analysis.json` (schema version `2`) holds beats, downbeats, bars, and resolved sections.
+Whichever backend runs, `validate_and_resolve_sections` verifies that bar indices are valid integers within `0..=bars.len()`, sorts sections, resolves `startBar` and `endBar` into exact seconds from the BeatThis bar table, and retries once automatically if the model returns malformed JSON or invalid ranges. The resulting `analysis.json` (schema version `3`) holds beats, downbeats, bars, and resolved sections. Users can also trigger a Gemini-only refresh on any playing track via `POST /api/tracks/:track_id/reanalyze`, which reuses the cached BeatThis bar grid and hot-swaps the new sections live without interrupting audio playback.
 
 ## Browser-side acoustic analysis and boundary snapping
 

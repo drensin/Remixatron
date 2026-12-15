@@ -88,12 +88,6 @@ export class RemixAudioPlayer {
     /** @private {?GainNode} */
     this.masterGain_ = null;
 
-    /** @private {?AnalyserNode} */
-    this.analyser_ = null;
-
-    /** @private {?Uint8Array} */
-    this.freqBins_ = null;
-
     /** @private {?AudioBuffer} */
     this.audioBuffer_ = null;
 
@@ -240,7 +234,16 @@ export class RemixAudioPlayer {
   }
 
   /**
-   * Lazily constructs the shared AudioContext and master analyser chain.
+   * Returns the currently decoded `AudioBuffer`, or null when unloaded.
+   *
+   * @return {?AudioBuffer} Active decoded audio buffer.
+   */
+  getAudioBuffer() {
+    return this.audioBuffer_;
+  }
+
+  /**
+   * Lazily constructs the shared AudioContext and master gain node.
    *
    * @private
    * @return {!AudioContext} Active Web Audio context.
@@ -250,11 +253,7 @@ export class RemixAudioPlayer {
       this.audioCtx_ = this.createAudioContext_();
       this.masterGain_ = this.audioCtx_.createGain();
       this.masterGain_.gain.value = 0.9;
-      this.analyser_ = this.audioCtx_.createAnalyser();
-      this.analyser_.fftSize = 256;
-      this.freqBins_ = new Uint8Array(this.analyser_.frequencyBinCount);
-      this.masterGain_.connect(this.analyser_);
-      this.analyser_.connect(this.audioCtx_.destination);
+      this.masterGain_.connect(this.audioCtx_.destination);
     }
     return this.audioCtx_;
   }
@@ -722,19 +721,6 @@ export class RemixAudioPlayer {
         Math.max(0, Math.min(seqLen, activeSeq.seqPos)) :
         0;
 
-    // Average the lowest 24 FFT bins (bass + low-mid punch) into a [0, 1]
-    // live energy scalar for reactive visual effects.
-    let energy = 0;
-    if (this.analyser_ && this.freqBins_) {
-      this.analyser_.getByteFrequencyData(this.freqBins_);
-      let sum = 0;
-      const sampleCount = Math.min(24, this.freqBins_.length);
-      for (let i = 0; i < sampleCount; i++) {
-        sum += this.freqBins_[i];
-      }
-      energy = sampleCount > 0 ? sum / (sampleCount * 255) : 0;
-    }
-
     return {
       isPlaying: true,
       beatIndex,
@@ -745,7 +731,7 @@ export class RemixAudioPlayer {
       jumpCount: this.jumpCount_,
       elapsedSec: this.totalPlaySec_ +
           Math.max(0, now - this.playStartCtxTime_),
-      energy,
+      energy: 0,
       pendingForceJump: this.pendingForceJump_,
     };
   }

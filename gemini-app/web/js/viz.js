@@ -1,17 +1,18 @@
 /**
  * @fileoverview Main-thread ambient visualizer coordinator for Remixatron V4.
  *
- * Ports V3's visual identity (neon glowing segment ring, 720-bin inner
- * waveform, glowing beat cursor, center branch countdown, quadratic jump arcs,
- * WebGL2 Fog shader, Mist clouds, and Lava Lamp blobs) without OffscreenCanvas
- * or `renderer.worker.js`:
- *  - `#jukebox-canvas` redraws ONLY when dirty (on track load, resize, or
- *    `activeSegmentIndex` change) at capped `dpr <= 2`.
- *  - `#sync-overlay` renders the 60 FPS cursor, countdown ring, candidate arcs,
- *    and 900 ms fading executed-jump flashes, and handles click-to-jump ring
- *    hit testing.
- *  - `#bg-shader` (Fog) and `#lava-lamp` (Mist / Lava) run at capped `dpr <= 1`
- *    and pause automatically when `document.hidden` or mode is `'none'`.
+ * Renders the circular Infinite Jukebox ring across four stacked canvases with
+ * zero per-frame `ctx.shadowBlur` calls and zero `#jukebox-canvas` redraws on
+ * jump or section transitions:
+ *  - `#jukebox-canvas` is a 100% static dimmed base layer (faint all-jump web,
+ *    batched 720-bar dimmed inner waveform, and dimmed outer ring segments),
+ *    redrawn ONLY on track load, waveform update, or viewport resize.
+ *  - `#sync-overlay` renders the active section's bright waveform and outer
+ *    ring arc, pass-batched candidate jump arcs, 900 ms jump flashes, a
+ *    pre-rendered glowing cursor sprite, center branch countdown, and cached
+ *    section label pill. Skips frames automatically while paused and clean.
+ *  - `#bg-shader` (Fog) and `#lava-lamp` (Mist / Lava) run at 0.5x DPR and
+ *    30 FPS, pausing automatically when `document.hidden` or mode is `'none'`.
  */
 
 import {MistEffect} from './mist.js';
@@ -43,10 +44,52 @@ const JUMP_FLASH_MS = 900;
 /** Maximum simultaneous Lava Lamp blobs. */
 const MAX_BLOBS = 30;
 
+/** Background canvas scale ratio (0.5x cuts GPU fragment fill-rate by 4x). */
+const BG_DPR = 0.5;
+
+/** Target frame interval in milliseconds for 30 FPS background effects. */
+const BG_FRAME_INTERVAL_MS = 33;
+
 /** Inner waveform geometry constants matching V3 `renderer.worker.js`. */
 const WAVEFORM_WIDTH_RATIO = 1.5;
 const WAVEFORM_GAP = 3;
 const WAVEFORM_MIN_AMPLITUDE = 0.1;
+
+/** Cursor sprite logical CSS dimensions and 2x oversampled backing size. */
+const CURSOR_SPRITE_CSS_SIZE = 64;
+const CURSOR_SPRITE_HALF_CSS = CURSOR_SPRITE_CSS_SIZE / 2;
+const CURSOR_SPRITE_PHYS_SIZE = 128;
+
+/** Backing size for pre-rendered Lava Lamp radial orb sprites. */
+const LAVA_SPRITE_SIZE = 128;
+
+/** Outer radius multiplier replacing Lava Lamp's removed `shadowBlur = 20`. */
+const LAVA_HALO_SCALE = 1.18;
+
+/** Blur-free concentric passes for dimmed base arcs on `#jukebox-canvas`. */
+const DIMMED_SEGMENT_PASSES = [
+  {lineWidth: 28, alpha: 0.05},
+  {lineWidth: 16, alpha: 0.13},
+  {lineWidth: 8, alpha: 0.38},
+];
+
+/** Blur-free tapered passes for active segment highlight on `#sync-overlay`. */
+const ACTIVE_SEGMENT_PASSES = [
+  {lineWidth: 36, alpha: 0.08},
+  {lineWidth: 24, alpha: 0.18},
+  {lineWidth: 15, alpha: 0.42},
+  {lineWidth: 8, alpha: 1.0},
+];
+
+/** Blur-free layered `'screen'` passes for active candidate jump arcs. */
+const CANDIDATE_ARC_PASSES = [
+  {lineWidth: 9.0, alpha: 0.16},
+  {lineWidth: 4.5, alpha: 0.34},
+  {lineWidth: 2.0, alpha: 0.92},
+];
+
+/** Font used for the active section pill underneath the center countdown. */
+const SECTION_PILL_FONT = '600 13px system-ui, -apple-system, sans-serif';
 
 /**
  * Pure hit-test helper mapping pointer coordinates relative to ring center
@@ -93,20 +136,66 @@ export function computeRingHitBeat(dx, dy, radius, duration, beats) {
 }
 
 /**
+ * Maps radial waveform bar indices to each musical segment using a monotonic
+ * time sweep matching the original `drawWaveformRing_` boundary ownership.
+ *
+ * @param {number} numBars Number of radial waveform bins around the ring.
+ * @param {number} duration Total track duration in seconds.
+ * @param {!Array<{start_time: number, end_time: number}>} segments Ordered
+ *     track segment spans.
+ * @return {{
+ *   ranges: !Array<{startBar: number, endBar: number}>,
+ *   inSegMask: !Uint8Array
+ * }} Per-segment `[startBar, endBar)` index spans and per-bar in-segment mask.
+ */
+export function computeWaveformBarSegments(numBars, duration, segments) {
+  const safeBars = Math.max(0, Math.floor(Number(numBars) || 0));
+  const safeSegs = Array.isArray(segments) ? segments : [];
+  const inSegMask = new Uint8Array(safeBars);
+  const ranges = safeSegs.map(() => ({startBar: 0, endBar: 0}));
+  if (safeBars === 0 || safeSegs.length === 0 ||
+      !Number.isFinite(duration) || duration <= 0) {
+    return {ranges, inSegMask};
+  }
+
+  let segCursor = 0;
+  for (let i = 0; i < safeBars; i++) {
+    const time = (i / safeBars) * duration;
+    while (segCursor + 1 < safeSegs.length &&
+           time >= safeSegs[segCursor].end_time) {
+      segCursor += 1;
+    }
+    const seg = safeSegs[segCursor];
+    if (seg && time >= seg.start_time && time <= seg.end_time) {
+      inSegMask[i] = 1;
+      const range = ranges[segCursor];
+      if (range.endBar === 0) {
+        range.startBar = i;
+      }
+      range.endBar = i + 1;
+    }
+  }
+  return {ranges, inSegMask};
+}
+
+/**
  * Coordinates the ambient canvas layers and click-to-jump interaction.
  */
 export class InfiniteJukeboxViz {
   /**
-   * @param {!HTMLCanvasElement} jukeboxCanvas Static ring + waveform canvas.
+   * @param {!HTMLCanvasElement} jukeboxCanvas Static dimmed ring canvas.
    * @param {{
    *   syncOverlay: (?HTMLCanvasElement|undefined),
    *   lavaCanvas: (?HTMLCanvasElement|undefined),
    *   bgShaderCanvas: (?HTMLCanvasElement|undefined),
-   *   onBeatClick: (function(number): void)=,
-   *   canInteract: (function(): boolean)=
+   *   createCanvas: ((function(): !HTMLCanvasElement)|undefined),
+   *   onBeatClick: ((function(number): void)|undefined),
+   *   canInteract: ((function(): boolean)|undefined)
    * }=} optConfig Optional DOM canvas references and interaction callbacks.
    */
   constructor(jukeboxCanvas, optConfig = {}) {
+    const hasDoc = typeof document !== 'undefined';
+
     /** @private @const {!HTMLCanvasElement} */
     this.jukeboxCanvas_ = jukeboxCanvas;
 
@@ -114,8 +203,9 @@ export class InfiniteJukeboxViz {
     this.jukeboxCtx_ = jukeboxCanvas.getContext('2d');
 
     /** @private @const {?HTMLCanvasElement} */
-    this.syncOverlay_ = optConfig.syncOverlay ||
-        document.getElementById('sync-overlay');
+    this.syncOverlay_ = 'syncOverlay' in optConfig ?
+        (optConfig.syncOverlay || null) :
+        (hasDoc ? document.getElementById('sync-overlay') : null);
 
     /** @private @const {?CanvasRenderingContext2D} */
     this.syncCtx_ = this.syncOverlay_ ?
@@ -123,8 +213,9 @@ export class InfiniteJukeboxViz {
         null;
 
     /** @private @const {?HTMLCanvasElement} */
-    this.lavaCanvas_ = optConfig.lavaCanvas ||
-        document.getElementById('lava-lamp');
+    this.lavaCanvas_ = 'lavaCanvas' in optConfig ?
+        (optConfig.lavaCanvas || null) :
+        (hasDoc ? document.getElementById('lava-lamp') : null);
 
     /** @private @const {?CanvasRenderingContext2D} */
     this.lavaCtx_ = this.lavaCanvas_ ?
@@ -132,8 +223,13 @@ export class InfiniteJukeboxViz {
         null;
 
     /** @private @const {?HTMLCanvasElement} */
-    this.bgShaderCanvas_ = optConfig.bgShaderCanvas ||
-        document.getElementById('bg-shader');
+    this.bgShaderCanvas_ = 'bgShaderCanvas' in optConfig ?
+        (optConfig.bgShaderCanvas || null) :
+        (hasDoc ? document.getElementById('bg-shader') : null);
+
+    /** @private @const {function(): !HTMLCanvasElement} */
+    this.createCanvas_ = optConfig.createCanvas ||
+        (() => document.createElement('canvas'));
 
     /** @private @const {function(number): void} */
     this.onBeatClick_ = optConfig.onBeatClick || (() => {});
@@ -150,6 +246,15 @@ export class InfiniteJukeboxViz {
     /** @private {!Float32Array} */
     this.waveformEnvelope_ = new Float32Array(0);
 
+    /** @private {!Float32Array} Precomputed `(x1, y1, x2, y2)` bar coords. */
+    this.waveformBars_ = new Float32Array(0);
+
+    /** @private {!Array<{startBar: number, endBar: number}>} */
+    this.segmentBarRanges_ = [];
+
+    /** @private {!Uint8Array} */
+    this.waveformInSegMask_ = new Uint8Array(0);
+
     /** @private {number} */
     this.duration_ = 0;
 
@@ -160,6 +265,9 @@ export class InfiniteJukeboxViz {
     this.height_ = 0;
 
     /** @private {number} */
+    this.fgDpr_ = 1;
+
+    /** @private {number} */
     this.centerX_ = 0;
 
     /** @private {number} */
@@ -167,6 +275,15 @@ export class InfiniteJukeboxViz {
 
     /** @private {number} */
     this.radius_ = 0;
+
+    /** @private {number} Cached `#sync-overlay` viewport left offset. */
+    this.overlayLeft_ = 0;
+
+    /** @private {number} Cached `#sync-overlay` viewport top offset. */
+    this.overlayTop_ = 0;
+
+    /** @private {string} Last cursor style written to `#sync-overlay`. */
+    this.lastCursor_ = 'default';
 
     /** @private {number} */
     this.activeBeatIndex_ = -1;
@@ -192,8 +309,28 @@ export class InfiniteJukeboxViz {
     /** @private {boolean} */
     this.isPlaying_ = false;
 
-    /** @private {boolean} */
+    /** @private {boolean} Static `#jukebox-canvas` rebuild flag. */
     this.jukeboxDirty_ = false;
+
+    /** @private {boolean} Paused `#sync-overlay` on-demand redraw flag. */
+    this.overlayDirty_ = false;
+
+    /**
+     * Cached truncated active section pill layout rebuilt on section/size
+     * change so `renderSyncOverlay()` never runs `measureText()` at 60 FPS.
+     * @private {?{
+     *   display: string,
+     *   cx: number,
+     *   labelY: number,
+     *   pillX: number,
+     *   pillY: number,
+     *   pillW: number,
+     *   pillH: number,
+     *   pillR: number,
+     *   accent: string
+     * }}
+     */
+    this.cachedSectionPill_ = null;
 
     /** @private {'none'|'fog'|'mist'|'lava'} */
     this.vizMode_ = 'none';
@@ -203,6 +340,12 @@ export class InfiniteJukeboxViz {
 
     /** @private {!Array<!Object>} */
     this.blobs_ = [];
+
+    /** @private {boolean} True while `#lava-lamp` holds drawn Lava pixels. */
+    this.lavaHasDrawn_ = false;
+
+    /** @private @const {!Map<string, !HTMLCanvasElement>} */
+    this.lavaSprites_ = new Map();
 
     /** @private {!Array<!Object>} */
     this.jumpFlashes_ = [];
@@ -220,36 +363,43 @@ export class InfiniteJukeboxViz {
     this.fogNovelty_ = 0.0;
 
     /** @private {?MistEffect} */
-    this.mist_ = this.lavaCtx_ ? new MistEffect(this.lavaCtx_, 1, 1) : null;
+    this.mist_ = this.lavaCtx_ ?
+        new MistEffect(
+            this.lavaCtx_, 1, 1, {createCanvas: this.createCanvas_}) :
+        null;
 
-    /** @private {?MoodShader} */
+    /** @private {?MoodShader} Lazily initialized on first `'fog'` enable. */
     this.moodShader_ = null;
-    if (this.bgShaderCanvas_) {
-      const shader = new MoodShader(this.bgShaderCanvas_);
-      if (shader.initWebGL()) {
-        this.moodShader_ = shader;
-      }
-    }
 
-    /** @private {number} */
-    this.lastBgFrameMs_ = 0;
+    /** @private {boolean} True after a lazy `MoodShader` init was attempted. */
+    this.moodShaderInitTried_ = false;
 
     /** @private {number} */
     this.lastFogFrameMs_ = 0;
 
-    /** @private {?number} */
-    this.bgRafId_ = null;
+    /** @private {number} */
+    this.lastMistFrameMs_ = 0;
+
+    /** @private {number} */
+    this.lastLavaFrameMs_ = 0;
+
+    /** @private @const {!HTMLCanvasElement} Pre-rendered 2x cursor glow. */
+    this.cursorSprite_ = this.buildCursorSprite_();
 
     this.resize();
     this.setVizMode('none');
     this.bindInteraction_();
-    const onViewportResize = () => this.resize();
-    window.addEventListener('resize', onViewportResize);
-    window.addEventListener('orientationchange', onViewportResize);
-    if (window.visualViewport) {
-      window.visualViewport.addEventListener('resize', onViewportResize);
+
+    if (typeof window !== 'undefined' &&
+        typeof window.addEventListener === 'function') {
+      const onViewportResize = () => this.resize();
+      window.addEventListener('resize', onViewportResize);
+      window.addEventListener('orientationchange', onViewportResize);
+      if (window.visualViewport &&
+          typeof window.visualViewport.addEventListener === 'function') {
+        window.visualViewport.addEventListener('resize', onViewportResize);
+      }
     }
-    this.startBackgroundLoop_();
   }
 
   /**
@@ -261,6 +411,19 @@ export class InfiniteJukeboxViz {
   setVizMode(mode) {
     const valid = ['none', 'fog', 'mist', 'lava'];
     this.vizMode_ = valid.includes(mode) ? mode : 'none';
+    this.lastMistFrameMs_ = 0;
+    this.lastLavaFrameMs_ = 0;
+
+    if (this.vizMode_ !== 'mist' && this.mist_) {
+      this.mist_.clear();
+    }
+    if (this.vizMode_ !== 'lava') {
+      this.blobs_ = [];
+      if (this.lavaHasDrawn_ && this.lavaCtx_) {
+        this.lavaCtx_.clearRect(0, 0, this.width_, this.height_);
+      }
+      this.lavaHasDrawn_ = false;
+    }
 
     if (this.lavaCanvas_) {
       const showLava = this.vizMode_ === 'lava' || this.vizMode_ === 'mist';
@@ -269,43 +432,60 @@ export class InfiniteJukeboxViz {
         this.lavaCtx_.clearRect(0, 0, this.width_, this.height_);
       }
     }
+
     if (this.bgShaderCanvas_) {
       const showFog = this.vizMode_ === 'fog';
       this.bgShaderCanvas_.style.display = showFog ? 'block' : 'none';
-      if (showFog && this.moodShader_) {
-        const bgDpr = Math.min(window.devicePixelRatio || 1, 1);
-        this.moodShader_.resize(this.width_, this.height_, bgDpr);
-        this.renderFogFrame_(performance.now());
+      if (showFog) {
+        const shader = this.ensureMoodShader_();
+        if (shader) {
+          shader.resize(this.width_, this.height_, BG_DPR);
+          this.lastFogFrameMs_ = performance.now();
+          this.renderFogFrame_(this.lastFogFrameMs_);
+        }
       }
-    }
-    if (this.vizMode_ !== 'mist' && this.mist_) {
-      this.mist_.clear();
-    }
-    if (this.vizMode_ !== 'lava') {
-      this.blobs_ = [];
     }
   }
 
   /**
-   * Updates playing state so cursor interpolation pauses cleanly when audio
-   * is paused.
+   * Updates playing state so cursor interpolation pauses cleanly and schedules
+   * one paused overlay refresh when transitioning between play and pause.
    *
    * @param {boolean} isPlaying True while audio playback is active.
    */
   setPlaying(isPlaying) {
-    this.isPlaying_ = Boolean(isPlaying);
+    const next = Boolean(isPlaying);
+    if (next !== this.isPlaying_) {
+      this.isPlaying_ = next;
+      this.overlayDirty_ = true;
+    }
   }
 
   /**
-   * Loads adapted beat/segment geometry and triggers a static ring redraw.
+   * Returns true when `#sync-overlay` needs a paint even while paused (for
+   * example right after a resize, seek, style toggle, pause, or active flash).
+   *
+   * @return {boolean} Whether `renderSyncOverlay()` should run this frame.
+   */
+  needsOverlayRender() {
+    return this.overlayDirty_ || this.jumpFlashes_.length > 0;
+  }
+
+  /**
+   * Loads adapted beat/segment geometry (and optional waveform envelope) and
+   * rebuilds the static `#jukebox-canvas` base layer once.
+   *
+   * Preserves the existing `waveformEnvelope_` when `optWaveform` is omitted so
+   * live `Loose <-> Strict` toggles never wipe the inner waveform ring.
    *
    * @param {{
    *   duration: number,
    *   beats: !Array<!Object>,
    *   segments: !Array<!Object>
    * }} payload Output from `buildVizPayload`.
+   * @param {!ArrayLike<number>=} optWaveform Optional 720-bin RMS envelope.
    */
-  setData(payload) {
+  setData(payload, optWaveform = undefined) {
     this.beats_ = Array.isArray(payload.beats) ? payload.beats : [];
     this.segments_ = Array.isArray(payload.segments) ? payload.segments : [];
     this.duration_ = Number(payload.duration) || 0;
@@ -313,28 +493,47 @@ export class InfiniteJukeboxViz {
       const last = this.beats_[this.beats_.length - 1];
       this.duration_ = last.start + last.duration;
     }
+    if (optWaveform !== undefined) {
+      this.waveformEnvelope_ = new Float32Array(optWaveform || []);
+    }
+    if (this.activeSegmentIndex_ >= this.segments_.length) {
+      this.activeSegmentIndex_ = -1;
+    }
+    if (this.activeBeatIndex_ >= this.beats_.length) {
+      this.activeBeatIndex_ = -1;
+    }
+
+    this.rebuildWaveformCache_();
+    this.rebuildSectionPillCache_();
     this.jukeboxDirty_ = true;
+    this.overlayDirty_ = true;
     this.redrawJukeboxIfDirty_();
   }
 
   /**
-   * Loads the 720-bin inner waveform envelope and marks the static ring dirty.
+   * Loads the 720-bin inner waveform envelope and rebuilds the static base.
    *
    * @param {!ArrayLike<number>} envelope Normalized RMS values in [0, 1].
    */
   setWaveformEnvelope(envelope) {
     this.waveformEnvelope_ = new Float32Array(envelope || []);
+    this.rebuildWaveformCache_();
     this.jukeboxDirty_ = true;
+    this.overlayDirty_ = true;
     this.redrawJukeboxIfDirty_();
   }
 
   /**
-   * Clears all track geometry, particles, and canvases.
+   * Clears all track geometry, caches, particles, and canvases.
    */
   clear() {
     this.beats_ = [];
     this.segments_ = [];
     this.waveformEnvelope_ = new Float32Array(0);
+    this.waveformBars_ = new Float32Array(0);
+    this.segmentBarRanges_ = [];
+    this.waveformInSegMask_ = new Uint8Array(0);
+    this.cachedSectionPill_ = null;
     this.duration_ = 0;
     this.activeBeatIndex_ = -1;
     this.activeSegmentIndex_ = -1;
@@ -343,6 +542,8 @@ export class InfiniteJukeboxViz {
     this.blobs_ = [];
     this.jumpFlashes_ = [];
     this.jukeboxDirty_ = false;
+    this.overlayDirty_ = false;
+    this.lavaHasDrawn_ = false;
     this.isPlaying_ = false;
 
     if (this.jukeboxCtx_) {
@@ -360,61 +561,84 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Resizes all canvases with capped DPR (`<= 2` ring/overlay, `<= 1`
-   * background effects) and fixes V3's missing initial `moodShader.resize()`.
+   * Resizes all canvases with capped DPR (`<= 2` foreground, `0.5` background),
+   * skipping redundant rebuilds when viewport geometry has not changed.
    */
   resize() {
     const parent = this.jukeboxCanvas_.parentElement;
-    const rect = parent ?
+    const fallbackW = typeof window !== 'undefined' ? window.innerWidth : 800;
+    const fallbackH = typeof window !== 'undefined' ? window.innerHeight : 600;
+    const rect = parent && typeof parent.getBoundingClientRect === 'function' ?
         parent.getBoundingClientRect() :
-        {width: window.innerWidth, height: window.innerHeight};
-    const w = Math.max(1, rect.width);
-    const h = Math.max(1, rect.height);
-    const fgDpr = Math.min(window.devicePixelRatio || 1, 2);
-    const bgDpr = Math.min(window.devicePixelRatio || 1, 1);
+        {width: fallbackW, height: fallbackH};
+    const w = Math.max(1, rect.width || fallbackW);
+    const h = Math.max(1, rect.height || fallbackH);
+    const rawDpr = (typeof window !== 'undefined' && window.devicePixelRatio) ||
+        1;
+    const fgDpr = Math.min(rawDpr, 2);
+
+    // Refresh cached overlay offsets even if size matched (e.g. layout shift).
+    if (this.syncOverlay_ &&
+        typeof this.syncOverlay_.getBoundingClientRect === 'function') {
+      const oRect = this.syncOverlay_.getBoundingClientRect();
+      this.overlayLeft_ = oRect.left;
+      this.overlayTop_ = oRect.top;
+    }
+
+    if (w === this.width_ && h === this.height_ && fgDpr === this.fgDpr_) {
+      return;
+    }
 
     this.width_ = w;
     this.height_ = h;
+    this.fgDpr_ = fgDpr;
     this.centerX_ = w / 2;
     this.centerY_ = h / 2;
     this.radius_ = Math.min(w, h) / 2.2;
 
-    // Static jukebox ring canvas.
-    this.jukeboxCanvas_.width = Math.floor(w * fgDpr);
-    this.jukeboxCanvas_.height = Math.floor(h * fgDpr);
+    const fgW = Math.max(1, Math.floor(w * fgDpr));
+    const fgH = Math.max(1, Math.floor(h * fgDpr));
+    const bgW = Math.max(1, Math.floor(w * BG_DPR));
+    const bgH = Math.max(1, Math.floor(h * BG_DPR));
+
+    // Static dimmed base jukebox ring canvas.
+    this.jukeboxCanvas_.width = fgW;
+    this.jukeboxCanvas_.height = fgH;
     if (this.jukeboxCtx_) {
       this.jukeboxCtx_.setTransform(fgDpr, 0, 0, fgDpr, 0, 0);
     }
 
     // 60 FPS sync overlay canvas.
     if (this.syncOverlay_ && this.syncCtx_) {
-      this.syncOverlay_.width = Math.floor(w * fgDpr);
-      this.syncOverlay_.height = Math.floor(h * fgDpr);
+      this.syncOverlay_.width = fgW;
+      this.syncOverlay_.height = fgH;
       this.syncCtx_.setTransform(fgDpr, 0, 0, fgDpr, 0, 0);
     }
 
-    // Lava / Mist background canvas (capped at 1x DPR for low GPU/CPU load).
+    // Lava / Mist background canvas at 0.5x DPR (4x less GPU fill-rate).
     if (this.lavaCanvas_ && this.lavaCtx_) {
-      this.lavaCanvas_.width = Math.floor(w * bgDpr);
-      this.lavaCanvas_.height = Math.floor(h * bgDpr);
-      this.lavaCtx_.setTransform(bgDpr, 0, 0, bgDpr, 0, 0);
+      this.lavaCanvas_.width = bgW;
+      this.lavaCanvas_.height = bgH;
+      this.lavaCtx_.setTransform(BG_DPR, 0, 0, BG_DPR, 0, 0);
     }
     if (this.mist_) {
       this.mist_.resize(w, h);
     }
 
-    // WebGL2 MoodShader (immediate resize fixes V3's 300x150 bug).
     if (this.moodShader_) {
-      this.moodShader_.resize(w, h, bgDpr);
+      this.moodShader_.resize(w, h, BG_DPR);
     }
 
+    this.rebuildWaveformCache_();
+    this.rebuildSectionPillCache_();
     this.jukeboxDirty_ = true;
+    this.overlayDirty_ = true;
     this.redrawJukeboxIfDirty_();
   }
 
   /**
-   * Fires strictly once per audible beat change to spawn ambient particles,
-   * update countdown state, and mark `#jukebox-canvas` dirty on segment change.
+   * Fires strictly once per audible beat change to update countdown/section
+   * state and spawn ambient particles without redrawing `#jukebox-canvas`.
    *
    * @param {number} beatIndex Newly active beat index.
    * @param {number} segmentIndex Newly active section index.
@@ -426,12 +650,12 @@ export class InfiniteJukeboxViz {
     this.currentSeqPos_ = Math.max(0, Number(seqPos) || 0);
     this.currentSeqLen_ = Math.max(0, Number(seqLen) || 0);
     this.lastBeatAtMs_ = performance.now();
+    this.overlayDirty_ = true;
 
     if (segmentIndex !== this.activeSegmentIndex_) {
       this.activeSegmentIndex_ = segmentIndex;
       this.fogNovelty_ = 1.0;
-      this.jukeboxDirty_ = true;
-      this.redrawJukeboxIfDirty_();
+      this.rebuildSectionPillCache_();
     }
 
     if (beatIndex < 0 || beatIndex >= this.beats_.length) {
@@ -478,16 +702,19 @@ export class InfiniteJukeboxViz {
     if (this.jumpFlashes_.length > 12) {
       this.jumpFlashes_.shift();
     }
+    this.overlayDirty_ = true;
   }
 
   /**
-   * Renders the 60 FPS sync-critical overlay: smooth cursor, candidate arcs,
-   * fading executed jump arcs, and clamped center branch countdown ring.
+   * Renders the 60 FPS sync-critical overlay: active section waveform and ring
+   * highlight, pass-batched candidate arcs, jump flashes, cursor sprite, center
+   * branch countdown, and cached section label pill.
    *
    * @param {number=} nowMs Current `performance.now()` timestamp.
    * @param {number=} audioCtxTime Current AudioContext time in seconds.
    */
   renderSyncOverlay(nowMs = performance.now(), audioCtxTime = 0) {
+    this.overlayDirty_ = false;
     if (!this.syncCtx_) {
       return;
     }
@@ -497,6 +724,14 @@ export class InfiniteJukeboxViz {
     if (this.beats_.length === 0 || this.duration_ <= 0) {
       return;
     }
+
+    // Paint active waveform before active outer ring segments (preserving exact
+    // z-order) AND before the `activeBeatIndex_` guard so pre-play state
+    // (`activeSegmentIndex_ === -1`, `activeBeatIndex_ === -1`) illuminates the
+    // entire ring brightly.
+    this.drawActiveWaveform_(ctx);
+    this.drawActiveSegments_(ctx);
+
     if (this.activeBeatIndex_ < 0 ||
         this.activeBeatIndex_ >= this.beats_.length) {
       return;
@@ -514,6 +749,192 @@ export class InfiniteJukeboxViz {
   }
 
   /**
+   * Advances and renders the active 30 FPS background effect (`Fog`, `Mist`, or
+   * `Lava`), driven from the unified main-thread `requestAnimationFrame` loop.
+   *
+   * @param {number=} nowMs Current monotonic timestamp in milliseconds.
+   */
+  renderBackground(nowMs = performance.now()) {
+    const isHidden = typeof document !== 'undefined' && document.hidden;
+    if (isHidden || this.vizMode_ === 'none') {
+      return;
+    }
+
+    if (this.vizMode_ === 'fog') {
+      const shader = this.ensureMoodShader_();
+      if (shader && nowMs - this.lastFogFrameMs_ >= BG_FRAME_INTERVAL_MS) {
+        this.lastFogFrameMs_ = nowMs;
+        this.renderFogFrame_(nowMs);
+      }
+      return;
+    }
+
+    if (this.vizMode_ === 'mist' && this.mist_) {
+      if (nowMs - this.lastMistFrameMs_ >= BG_FRAME_INTERVAL_MS) {
+        this.lastMistFrameMs_ = nowMs;
+        this.mist_.render(nowMs);
+      }
+      return;
+    }
+
+    if (this.vizMode_ === 'lava' && this.lavaCtx_) {
+      if (nowMs - this.lastLavaFrameMs_ >= BG_FRAME_INTERVAL_MS) {
+        const dt = this.lastLavaFrameMs_ > 0 ?
+            Math.max(0, Math.min(100, nowMs - this.lastLavaFrameMs_)) :
+            BG_FRAME_INTERVAL_MS;
+        this.lastLavaFrameMs_ = nowMs;
+        this.renderLavaFrame_(nowMs, dt);
+      }
+    }
+  }
+
+  /**
+   * Lazily initializes `MoodShader` on first Fog activation so default `'none'`
+   * mode never allocates a WebGL2 context or compiles shaders at startup.
+   *
+   * @private
+   * @return {?MoodShader} Ready `MoodShader` instance, or null if unavailable.
+   */
+  ensureMoodShader_() {
+    if (this.moodShader_ || this.moodShaderInitTried_ ||
+        !this.bgShaderCanvas_) {
+      return this.moodShader_;
+    }
+    this.moodShaderInitTried_ = true;
+    const shader = new MoodShader(this.bgShaderCanvas_);
+    if (shader.initWebGL()) {
+      shader.resize(this.width_, this.height_, BG_DPR);
+      this.moodShader_ = shader;
+    }
+    return this.moodShader_;
+  }
+
+  /**
+   * Pre-renders the glowing white playback cursor into a 128x128 (2x DPR)
+   * offscreen sprite so `drawCursor_()` stamps one bitmap with zero blur cost.
+   *
+   * @private
+   * @return {!HTMLCanvasElement} Cached cursor glow sprite canvas.
+   */
+  buildCursorSprite_() {
+    const canvas = this.createCanvas_();
+    canvas.width = CURSOR_SPRITE_PHYS_SIZE;
+    canvas.height = CURSOR_SPRITE_PHYS_SIZE;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      const half = CURSOR_SPRITE_PHYS_SIZE / 2;
+      const grad = ctx.createRadialGradient(half, half, 0, half, half, half);
+      grad.addColorStop(0.0, 'rgba(255, 255, 255, 1.0)');
+      grad.addColorStop(0.25, 'rgba(255, 255, 255, 1.0)');
+      grad.addColorStop(0.34, 'rgba(255, 255, 255, 0.52)');
+      grad.addColorStop(0.56, 'rgba(255, 255, 255, 0.16)');
+      grad.addColorStop(0.80, 'rgba(255, 255, 255, 0.04)');
+      grad.addColorStop(1.0, 'rgba(255, 255, 255, 0.0)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, CURSOR_SPRITE_PHYS_SIZE, CURSOR_SPRITE_PHYS_SIZE);
+    }
+    return canvas;
+  }
+
+  /**
+   * Precomputes all 720 radial waveform bar endpoints `(x1, y1, x2, y2)` and
+   * per-segment bar index ranges once on data load or resize.
+   *
+   * @private
+   */
+  rebuildWaveformCache_() {
+    this.waveformBars_ = new Float32Array(0);
+    this.segmentBarRanges_ = [];
+    this.waveformInSegMask_ = new Uint8Array(0);
+
+    const numBars = this.waveformEnvelope_.length;
+    if (numBars === 0 || this.segments_.length === 0 || this.duration_ <= 0) {
+      return;
+    }
+
+    const segmentRingWidth = 15;
+    const waveformRingWidth = segmentRingWidth * WAVEFORM_WIDTH_RATIO;
+    const baselineRadius =
+        this.radius_ - segmentRingWidth / 2 - WAVEFORM_GAP -
+        waveformRingWidth / 2;
+    if (baselineRadius <= 12) {
+      return;
+    }
+
+    const bars = new Float32Array(numBars * 4);
+    for (let i = 0; i < numBars; i++) {
+      const angle = (i / numBars) * Math.PI * 2 - Math.PI / 2;
+      const amp = Math.max(
+          this.waveformEnvelope_[i] || 0, WAVEFORM_MIN_AMPLITUDE);
+      const halfH = (waveformRingWidth / 2) * amp;
+      const cosA = Math.cos(angle);
+      const sinA = Math.sin(angle);
+      const base = i * 4;
+      bars[base] = this.centerX_ + cosA * (baselineRadius - halfH);
+      bars[base + 1] = this.centerY_ + sinA * (baselineRadius - halfH);
+      bars[base + 2] = this.centerX_ + cosA * (baselineRadius + halfH);
+      bars[base + 3] = this.centerY_ + sinA * (baselineRadius + halfH);
+    }
+
+    const {ranges, inSegMask} = computeWaveformBarSegments(
+        numBars, this.duration_, this.segments_);
+    this.waveformBars_ = bars;
+    this.segmentBarRanges_ = ranges;
+    this.waveformInSegMask_ = inSegMask;
+  }
+
+  /**
+   * Precomputes the truncated active section label text and pill geometry once
+   * per section change or resize so 60 FPS frames never call `measureText()`.
+   *
+   * @private
+   */
+  rebuildSectionPillCache_() {
+    this.cachedSectionPill_ = null;
+    if (!this.syncCtx_ ||
+        this.activeSegmentIndex_ < 0 ||
+        this.activeSegmentIndex_ >= this.segments_.length) {
+      return;
+    }
+    const seg = this.segments_[this.activeSegmentIndex_];
+    const rawLabel = (seg && seg.displayLabel ? seg.displayLabel : '').trim();
+    if (!rawLabel) {
+      return;
+    }
+
+    const ctx = this.syncCtx_;
+    const cx = this.centerX_;
+    const labelY = this.centerY_ + 62;
+    const maxTextWidth = Math.max(96, this.radius_ * 1.15);
+
+    ctx.font = SECTION_PILL_FONT;
+    let display = rawLabel;
+    if (ctx.measureText(display).width > maxTextWidth) {
+      while (display.length > 3 &&
+             ctx.measureText(`${display}...`).width > maxTextWidth) {
+        display = display.slice(0, -1).trimEnd();
+      }
+      display = `${display}...`;
+    }
+
+    const textWidth = ctx.measureText(display).width;
+    const padX = 12;
+    const pillH = 24;
+    const pillW = textWidth + padX * 2;
+    this.cachedSectionPill_ = {
+      display,
+      cx,
+      labelY,
+      pillX: cx - pillW / 2,
+      pillY: labelY - pillH / 2,
+      pillW,
+      pillH,
+      pillR: pillH / 2,
+      accent: SEGMENT_COLORS[seg.label % SEGMENT_COLORS.length],
+    };
+  }
+
+  /**
    * Converts a song timestamp in seconds into a clockwise radian angle
    * starting at 12 o'clock (`-PI / 2`).
    *
@@ -526,8 +947,8 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Redraws `#jukebox-canvas` (faint ambient jump web + 720-bin inner waveform
-   * + 3-pass neon segment arcs) only when marked dirty.
+   * Redraws the static dimmed base `#jukebox-canvas` only on track load,
+   * waveform change, or viewport resize (never on section transitions).
    *
    * @private
    */
@@ -545,17 +966,15 @@ export class InfiniteJukeboxViz {
 
     ctx.lineCap = 'butt';
     this.drawAllJumpArcs_(ctx);
-    this.drawWaveformRing_(ctx);
-    this.drawSegments_(ctx);
+    this.drawDimmedWaveform_(ctx);
+    this.drawDimmedSegments_(ctx);
   }
 
   /**
    * Draws all detected remix jump connections faintly across the ring interior.
    *
-   * Cached onto `#jukebox-canvas` so even dense graphs cost zero per-frame CPU
-   * during 60 FPS playback. Symmetric jump pairs are deduplicated and opacity
-   * adapts smoothly to total edge count so both sparse and dense tracks remain
-   * atmospheric without washing out the active bold jump arcs drawn on top.
+   * Rendered once onto `#jukebox-canvas` per track load/resize using per-edge
+   * `'screen'` blending so overlapping silk threads retain additive hub glow.
    *
    * @private
    * @param {!CanvasRenderingContext2D} ctx Static jukebox canvas 2D context.
@@ -570,8 +989,6 @@ export class InfiniteJukeboxViz {
     const seenPairs = new Set();
     const edges = [];
 
-    // Walk every beat's jump list and keep each undirected pair once so
-    // bidirectional edges are not double-drawn at double brightness.
     for (let srcIdx = 0; srcIdx < numBeats; srcIdx++) {
       const candidates = this.beats_[srcIdx].jump_candidates;
       if (!Array.isArray(candidates) || candidates.length === 0) {
@@ -597,18 +1014,13 @@ export class InfiniteJukeboxViz {
       return;
     }
 
-    // Scale opacity smoothly with unique edge count: clear silk threads on
-    // sparse tracks (~0.20) and delicate glowing ribbons on dense tracks.
     const alpha = Math.max(0.06, Math.min(0.20, 32 / edges.length));
 
     ctx.save();
     ctx.globalCompositeOperation = 'screen';
     ctx.lineWidth = 1.0;
-    ctx.shadowBlur = 0;
     ctx.globalAlpha = alpha;
 
-    // Draw each jump connection as a quadratic curve pulled toward the ring
-    // center, tinted by the destination section's neon color.
     for (let i = 0; i < edges.length; i++) {
       const edge = edges[i];
       const srcBeat = this.beats_[edge.srcIdx];
@@ -635,135 +1047,156 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Draws V3's 3-pass neon glow segment arcs around the outer ring.
+   * Draws all 720 inner waveform bars in their dimmed state in one batched
+   * path onto `#jukebox-canvas`.
    *
    * @private
-   * @param {!CanvasRenderingContext2D} ctx Canvas 2D context.
+   * @param {!CanvasRenderingContext2D} ctx Static jukebox canvas 2D context.
    */
-  drawSegments_(ctx) {
-    for (let i = 0; i < this.segments_.length; i++) {
-      const seg = this.segments_[i];
-      const startAngle = this.getAngle_(seg.start_time);
-      const endAngle = this.getAngle_(seg.end_time);
-      if (endAngle <= startAngle) {
-        continue;
-      }
-      const color = SEGMENT_COLORS[seg.label % SEGMENT_COLORS.length];
-      const isActive =
-          this.activeSegmentIndex_ === -1 || this.activeSegmentIndex_ === i;
-
-      // Pass 1: wide outer glow.
-      ctx.lineWidth = 20;
-      ctx.shadowBlur = 25;
-      ctx.shadowColor = color;
-      ctx.strokeStyle = color;
-      ctx.globalAlpha = isActive ? 0.25 : 0.08;
-      ctx.beginPath();
-      ctx.arc(this.centerX_, this.centerY_, this.radius_, startAngle, endAngle);
-      ctx.stroke();
-
-      // Pass 2: medium inner bloom.
-      ctx.lineWidth = 15;
-      ctx.shadowBlur = 10;
-      ctx.globalAlpha = isActive ? 0.5 : 0.15;
-      ctx.beginPath();
-      ctx.arc(this.centerX_, this.centerY_, this.radius_, startAngle, endAngle);
-      ctx.stroke();
-
-      // Pass 3: crisp neon core.
-      ctx.lineWidth = 8;
-      ctx.shadowBlur = 0;
-      ctx.globalAlpha = isActive ? 1.0 : 0.4;
-      ctx.beginPath();
-      ctx.arc(this.centerX_, this.centerY_, this.radius_, startAngle, endAngle);
-      ctx.stroke();
-    }
-    ctx.shadowBlur = 0;
-    ctx.globalAlpha = 1.0;
-  }
-
-  /**
-   * Draws the 720-bin inner RMS waveform ring inside the neon segment circle.
-   *
-   * @private
-   * @param {!CanvasRenderingContext2D} ctx Canvas 2D context.
-   */
-  drawWaveformRing_(ctx) {
-    const numBars = this.waveformEnvelope_.length;
-    if (numBars === 0 || this.segments_.length === 0) {
+  drawDimmedWaveform_(ctx) {
+    const bars = this.waveformBars_;
+    if (bars.length === 0) {
       return;
     }
 
-    // Position the inner waveform band just inside the outer neon ring,
-    // leaving a crisp gap so bright bars never bleed into segment arcs.
-    const segmentRingWidth = 15;
-    const waveformRingWidth = segmentRingWidth * WAVEFORM_WIDTH_RATIO;
-    const baselineRadius =
-        this.radius_ - segmentRingWidth / 2 - WAVEFORM_GAP -
-        waveformRingWidth / 2;
-    if (baselineRadius <= 12) {
-      return;
-    }
-
-    // Advance a monotonic segment cursor as we sweep clockwise from 12 o'clock
-    // so each waveform bar inherits active/dim styling in O(1) amortized time.
-    let segCursor = 0;
-    ctx.lineWidth = 1.5;
     ctx.lineCap = 'round';
-
-    for (let i = 0; i < numBars; i++) {
-      const normalizedPos = i / numBars;
-      const angle = normalizedPos * Math.PI * 2 - Math.PI / 2;
-      const time = normalizedPos * this.duration_;
-
-      while (segCursor + 1 < this.segments_.length &&
-             time >= this.segments_[segCursor].end_time) {
-        segCursor += 1;
-      }
-      const seg = this.segments_[segCursor];
-      const inSeg = seg && time >= seg.start_time && time <= seg.end_time;
-      const isActive = inSeg &&
-          (this.activeSegmentIndex_ === -1 ||
-           this.activeSegmentIndex_ === segCursor);
-
-      // Clamp quiet passages to a small minimum height so silent intros still
-      // draw a subtle unbroken circular hairline.
-      const amp = Math.max(
-          this.waveformEnvelope_[i] || 0, WAVEFORM_MIN_AMPLITUDE);
-      const halfH = (waveformRingWidth / 2) * amp;
-      const cosA = Math.cos(angle);
-      const sinA = Math.sin(angle);
-
-      ctx.beginPath();
-      ctx.moveTo(
-          this.centerX_ + cosA * (baselineRadius - halfH),
-          this.centerY_ + sinA * (baselineRadius - halfH));
-      ctx.lineTo(
-          this.centerX_ + cosA * (baselineRadius + halfH),
-          this.centerY_ + sinA * (baselineRadius + halfH));
-
-      // Illuminate bars belonging to the active section in glowing white and
-      // dim inactive sections so the listener can see where playback sits.
-      if (isActive) {
-        ctx.shadowBlur = 6;
-        ctx.shadowColor = '#FFFFFF';
-        ctx.globalAlpha = 1.0;
-        ctx.strokeStyle = '#FFFFFF';
-      } else {
-        ctx.shadowBlur = 0;
-        ctx.globalAlpha = 0.35;
-        ctx.strokeStyle = '#AAAAAA';
-      }
-      ctx.stroke();
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = '#AAAAAA';
+    ctx.globalAlpha = 0.35;
+    ctx.beginPath();
+    for (let base = 0; base < bars.length; base += 4) {
+      ctx.moveTo(bars[base], bars[base + 1]);
+      ctx.lineTo(bars[base + 2], bars[base + 3]);
     }
-
-    ctx.shadowBlur = 0;
+    ctx.stroke();
     ctx.globalAlpha = 1.0;
     ctx.lineCap = 'butt';
   }
 
   /**
-   * Draws the smoothly interpolated white glowing playback cursor.
+   * Draws all outer ring segments in their dimmed state onto `#jukebox-canvas`
+   * using 3 blur-free concentric neon passes.
+   *
+   * @private
+   * @param {!CanvasRenderingContext2D} ctx Static jukebox canvas 2D context.
+   */
+  drawDimmedSegments_(ctx) {
+    ctx.lineCap = 'butt';
+    ctx.globalCompositeOperation = 'source-over';
+    for (let i = 0; i < this.segments_.length; i++) {
+      this.strokeSegmentArc_(ctx, this.segments_[i], DIMMED_SEGMENT_PASSES);
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  /**
+   * Draws the bright active section's waveform bars on `#sync-overlay` in two
+   * batched blur-free paths (soft halo + crisp white core).
+   *
+   * @private
+   * @param {!CanvasRenderingContext2D} ctx Sync overlay 2D context.
+   */
+  drawActiveWaveform_(ctx) {
+    const bars = this.waveformBars_;
+    const numBars = bars.length >> 2;
+    if (numBars === 0) {
+      return;
+    }
+
+    let startBar = 0;
+    let endBar = 0;
+    if (this.activeSegmentIndex_ === -1) {
+      startBar = 0;
+      endBar = numBars;
+    } else if (this.activeSegmentIndex_ >= 0 &&
+               this.activeSegmentIndex_ < this.segmentBarRanges_.length) {
+      const range = this.segmentBarRanges_[this.activeSegmentIndex_];
+      startBar = range.startBar;
+      endBar = range.endBar;
+    } else {
+      return;
+    }
+    if (endBar <= startBar) {
+      return;
+    }
+
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = '#FFFFFF';
+
+    // Build the active bar path once and stroke halo + crisp core without blur.
+    ctx.beginPath();
+    for (let i = startBar; i < endBar; i++) {
+      if (this.waveformInSegMask_[i] !== 1) {
+        continue;
+      }
+      const base = i * 4;
+      ctx.moveTo(bars[base], bars[base + 1]);
+      ctx.lineTo(bars[base + 2], bars[base + 3]);
+    }
+    ctx.lineWidth = 4.0;
+    ctx.globalAlpha = 0.24;
+    ctx.stroke();
+
+    ctx.lineWidth = 1.5;
+    ctx.globalAlpha = 1.0;
+    ctx.stroke();
+    ctx.lineCap = 'butt';
+  }
+
+  /**
+   * Draws the active outer ring segment (or all segments pre-play when
+   * `activeSegmentIndex_ === -1`) brightly on `#sync-overlay` using 4 tapered
+   * blur-free passes.
+   *
+   * @private
+   * @param {!CanvasRenderingContext2D} ctx Sync overlay 2D context.
+   */
+  drawActiveSegments_(ctx) {
+    if (this.segments_.length === 0) {
+      return;
+    }
+    ctx.lineCap = 'butt';
+    ctx.globalCompositeOperation = 'source-over';
+    if (this.activeSegmentIndex_ === -1) {
+      for (let i = 0; i < this.segments_.length; i++) {
+        this.strokeSegmentArc_(ctx, this.segments_[i], ACTIVE_SEGMENT_PASSES);
+      }
+    } else if (this.activeSegmentIndex_ >= 0 &&
+               this.activeSegmentIndex_ < this.segments_.length) {
+      this.strokeSegmentArc_(
+          ctx, this.segments_[this.activeSegmentIndex_], ACTIVE_SEGMENT_PASSES);
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  /**
+   * Strokes a single circular segment arc using layered blur-free passes.
+   *
+   * @private
+   * @param {!CanvasRenderingContext2D} ctx Target 2D canvas context.
+   * @param {!Object} seg Segment object with `start_time`, `end_time`, `label`.
+   * @param {!Array<{lineWidth: number, alpha: number}>} passes Layer specs.
+   */
+  strokeSegmentArc_(ctx, seg, passes) {
+    const startAngle = this.getAngle_(seg.start_time);
+    const endAngle = this.getAngle_(seg.end_time);
+    if (endAngle <= startAngle) {
+      return;
+    }
+    const color = SEGMENT_COLORS[seg.label % SEGMENT_COLORS.length];
+    ctx.strokeStyle = color;
+    ctx.beginPath();
+    ctx.arc(this.centerX_, this.centerY_, this.radius_, startAngle, endAngle);
+    for (let p = 0; p < passes.length; p++) {
+      ctx.lineWidth = passes[p].lineWidth;
+      ctx.globalAlpha = passes[p].alpha;
+      ctx.stroke();
+    }
+  }
+
+  /**
+   * Draws the smoothly interpolated white glowing playback cursor using the
+   * pre-rendered 128x128 sprite (zero per-frame `shadowBlur`).
    *
    * @private
    * @param {!CanvasRenderingContext2D} ctx Sync overlay 2D context.
@@ -782,17 +1215,17 @@ export class InfiniteJukeboxViz {
     const x = this.centerX_ + Math.cos(angle) * this.radius_;
     const y = this.centerY_ + Math.sin(angle) * this.radius_;
 
-    ctx.shadowBlur = 15;
-    ctx.shadowColor = '#FFFFFF';
-    ctx.beginPath();
-    ctx.arc(x, y, 8, 0, Math.PI * 2);
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fill();
-    ctx.shadowBlur = 0;
+    ctx.drawImage(
+        this.cursorSprite_,
+        x - CURSOR_SPRITE_HALF_CSS,
+        y - CURSOR_SPRITE_HALF_CSS,
+        CURSOR_SPRITE_CSS_SIZE,
+        CURSOR_SPRITE_CSS_SIZE);
   }
 
   /**
-   * Draws candidate jump arcs radiating from the currently active beat.
+   * Draws candidate jump arcs radiating from the active beat using 3 blur-free
+   * passes batched by pass so halos never wash out bright cores at `(sx, sy)`.
    *
    * @private
    * @param {!CanvasRenderingContext2D} ctx Sync overlay 2D context.
@@ -809,42 +1242,39 @@ export class InfiniteJukeboxViz {
     const sx = this.centerX_ + Math.cos(angle) * innerR;
     const sy = this.centerY_ + Math.sin(angle) * innerR;
 
-    ctx.globalCompositeOperation = 'screen';
-
-    for (const targetIdx of candidates) {
+    const arcs = [];
+    for (let i = 0; i < candidates.length; i++) {
+      const targetIdx = candidates[i];
       if (targetIdx < 0 || targetIdx >= this.beats_.length) {
         continue;
       }
       const targetBeat = this.beats_[targetIdx];
       const targetAngle = this.getAngle_(targetBeat.start);
-      const tx = this.centerX_ + Math.cos(targetAngle) * innerR;
-      const ty = this.centerY_ + Math.sin(targetAngle) * innerR;
-
       const targetSeg = this.segments_[targetBeat.segment];
-      const color = targetSeg ?
-          SEGMENT_COLORS[targetSeg.label % SEGMENT_COLORS.length] :
-          '#FFFFFF';
+      arcs.push({
+        tx: this.centerX_ + Math.cos(targetAngle) * innerR,
+        ty: this.centerY_ + Math.sin(targetAngle) * innerR,
+        color: targetSeg ?
+            SEGMENT_COLORS[targetSeg.label % SEGMENT_COLORS.length] :
+            '#FFFFFF',
+      });
+    }
+    if (arcs.length === 0) {
+      return;
+    }
 
-      // Pass 1: bold outer glow so active jump paths stand out clearly above
-      // the faint static jump web.
-      ctx.lineWidth = 5.0;
-      ctx.shadowBlur = 14;
-      ctx.shadowColor = color;
-      ctx.strokeStyle = color;
-      ctx.globalAlpha = 0.45;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.quadraticCurveTo(this.centerX_, this.centerY_, tx, ty);
-      ctx.stroke();
-
-      // Pass 2: crisp bright core.
-      ctx.lineWidth = 2.2;
-      ctx.shadowBlur = 0;
-      ctx.globalAlpha = 0.92;
-      ctx.beginPath();
-      ctx.moveTo(sx, sy);
-      ctx.quadraticCurveTo(this.centerX_, this.centerY_, tx, ty);
-      ctx.stroke();
+    ctx.globalCompositeOperation = 'screen';
+    for (let p = 0; p < CANDIDATE_ARC_PASSES.length; p++) {
+      ctx.lineWidth = CANDIDATE_ARC_PASSES[p].lineWidth;
+      ctx.globalAlpha = CANDIDATE_ARC_PASSES[p].alpha;
+      for (let i = 0; i < arcs.length; i++) {
+        ctx.strokeStyle = arcs[i].color;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.quadraticCurveTo(this.centerX_, this.centerY_,
+            arcs[i].tx, arcs[i].ty);
+        ctx.stroke();
+      }
     }
 
     ctx.globalCompositeOperation = 'source-over';
@@ -852,8 +1282,8 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Draws 900 ms fading quadratic flashes for executed remix jumps, starting
-   * each flash at the exact Web Audio boundary `atCtxTime`.
+   * Draws 900 ms fading quadratic flashes for executed remix jumps using 2
+   * blur-free `'screen'` white passes synced to each jump's `atCtxTime`.
    *
    * @private
    * @param {!CanvasRenderingContext2D} ctx Sync overlay 2D context.
@@ -867,12 +1297,11 @@ export class InfiniteJukeboxViz {
 
     const innerR = Math.max(10, this.radius_ - 20);
     ctx.globalCompositeOperation = 'screen';
+    ctx.strokeStyle = '#FFFFFF';
     let writeIdx = 0;
 
     for (let i = 0; i < this.jumpFlashes_.length; i++) {
       const flash = this.jumpFlashes_[i];
-      // Wait until the scheduled audio jump actually becomes audible, and drop
-      // stale jumps that already expired while the tab was hidden.
       if (flash.startedMs === null) {
         if (flash.atCtxTime > 0 && audioCtxTime > 0) {
           if (audioCtxTime < flash.atCtxTime) {
@@ -906,19 +1335,22 @@ export class InfiniteJukeboxViz {
       const tx = this.centerX_ + Math.cos(dstAngle) * innerR;
       const ty = this.centerY_ + Math.sin(dstAngle) * innerR;
 
-      ctx.lineWidth = 3 + 3 * fade;
-      ctx.shadowBlur = 18 * fade;
-      ctx.shadowColor = '#FFFFFF';
-      ctx.strokeStyle = '#FFFFFF';
-      ctx.globalAlpha = 0.85 * fade;
       ctx.beginPath();
       ctx.moveTo(sx, sy);
       ctx.quadraticCurveTo(this.centerX_, this.centerY_, tx, ty);
+
+      // Pass 1: wide luminous halo.
+      ctx.lineWidth = 8 + 8 * fade;
+      ctx.globalAlpha = 0.28 * fade;
+      ctx.stroke();
+
+      // Pass 2: crisp white core.
+      ctx.lineWidth = 2.5 + 2.5 * fade;
+      ctx.globalAlpha = 0.90 * fade;
       ctx.stroke();
     }
 
     this.jumpFlashes_.length = writeIdx;
-    ctx.shadowBlur = 0;
     ctx.globalCompositeOperation = 'source-over';
     ctx.globalAlpha = 1.0;
   }
@@ -972,57 +1404,27 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Draws the currently playing Gemini section label directly underneath the
-   * center jump countdown ring inside a translucent dark pill for crisp
-   * legibility over jump arcs.
+   * Draws the currently playing Gemini section label using cached pill geometry
+   * rebuilt only on section change or resize (zero per-frame `measureText()`).
    *
    * @private
    * @param {!CanvasRenderingContext2D} ctx Sync overlay 2D context.
    */
   drawActiveSectionLabel_(ctx) {
-    if (this.activeSegmentIndex_ < 0 ||
-        this.activeSegmentIndex_ >= this.segments_.length) {
-      return;
-    }
-    const seg = this.segments_[this.activeSegmentIndex_];
-    const rawLabel = (seg && seg.displayLabel ? seg.displayLabel : '').trim();
-    if (!rawLabel) {
+    const pill = this.cachedSectionPill_;
+    if (!pill) {
       return;
     }
 
-    // Place pill right beneath the 40 px countdown ring while ensuring enough
-    // clearance inside the inner waveform ring on smaller screens.
-    const cx = this.centerX_;
-    const labelY = this.centerY_ + 62;
-    const maxTextWidth = Math.max(96, this.radius_ * 1.15);
+    const {
+      display, cx, labelY, pillX, pillY, pillW, pillH, pillR, accent,
+    } = pill;
 
     ctx.save();
-    ctx.font = '600 13px system-ui, -apple-system, sans-serif';
+    ctx.font = SECTION_PILL_FONT;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
 
-    // Truncate overly long labels with an ellipsis so text stays cleanly
-    // inside the ring interior.
-    let display = rawLabel;
-    if (ctx.measureText(display).width > maxTextWidth) {
-      while (display.length > 3 &&
-             ctx.measureText(`${display}...`).width > maxTextWidth) {
-        display = display.slice(0, -1).trimEnd();
-      }
-      display = `${display}...`;
-    }
-
-    const textWidth = ctx.measureText(display).width;
-    const padX = 12;
-    const pillH = 24;
-    const pillW = textWidth + padX * 2;
-    const pillX = cx - pillW / 2;
-    const pillY = labelY - pillH / 2;
-    const pillR = pillH / 2;
-    const accent = SEGMENT_COLORS[seg.label % SEGMENT_COLORS.length];
-
-    // Translucent dark backdrop keeps the label crisp even when bright jump
-    // arcs cross the ring center.
     ctx.beginPath();
     ctx.moveTo(pillX + pillR, pillY);
     ctx.lineTo(pillX + pillW - pillR, pillY);
@@ -1049,32 +1451,49 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Wires hover cursor and click-to-jump handling onto `#sync-overlay`.
+   * Wires O(1) hover cursor checks (using cached bounds) and click-to-jump
+   * handling onto `#sync-overlay`.
    *
    * @private
    */
   bindInteraction_() {
-    if (!this.syncOverlay_) {
+    if (!this.syncOverlay_ ||
+        typeof this.syncOverlay_.addEventListener !== 'function') {
       return;
     }
-    const resolveHit = (event) => {
-      if (!this.canInteract_() || this.beats_.length === 0) {
-        return -1;
-      }
-      const rect = this.syncOverlay_.getBoundingClientRect();
-      const dx = (event.clientX - rect.left) - this.centerX_;
-      const dy = (event.clientY - rect.top) - this.centerY_;
-      return computeRingHitBeat(
-          dx, dy, this.radius_, this.duration_, this.beats_);
-    };
 
     this.syncOverlay_.addEventListener('pointermove', (event) => {
-      const hit = resolveHit(event);
-      this.syncOverlay_.style.cursor = hit >= 0 ? 'pointer' : 'default';
+      if (event.pointerType === 'touch') {
+        return;
+      }
+      let nextCursor = 'default';
+      if (this.canInteract_() && this.beats_.length > 0 && this.radius_ > 0) {
+        const dx = (event.clientX - this.overlayLeft_) - this.centerX_;
+        const dy = (event.clientY - this.overlayTop_) - this.centerY_;
+        const dist = Math.hypot(dx, dy);
+        const minR = Math.max(8, this.radius_ - 36);
+        const maxR = this.radius_ + 24;
+        if (dist >= minR && dist <= maxR) {
+          nextCursor = 'pointer';
+        }
+      }
+      if (nextCursor !== this.lastCursor_) {
+        this.lastCursor_ = nextCursor;
+        this.syncOverlay_.style.cursor = nextCursor;
+      }
     });
 
     this.syncOverlay_.addEventListener('click', (event) => {
-      const hit = resolveHit(event);
+      if (!this.canInteract_() || this.beats_.length === 0) {
+        return;
+      }
+      const rect = this.syncOverlay_.getBoundingClientRect();
+      this.overlayLeft_ = rect.left;
+      this.overlayTop_ = rect.top;
+      const dx = (event.clientX - rect.left) - this.centerX_;
+      const dy = (event.clientY - rect.top) - this.centerY_;
+      const hit = computeRingHitBeat(
+          dx, dy, this.radius_, this.duration_, this.beats_);
       if (hit >= 0) {
         this.onBeatClick_(hit);
       }
@@ -1107,32 +1526,43 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Advances and renders active background effects (`Fog`, `Mist`, `Lava`),
-   * automatically pausing whenever `document.hidden` or mode is `'none'`.
+   * Lazily builds and caches a 128x128 radial orb sprite for Lava Lamp mode,
+   * eliminating per-blob `createRadialGradient`, string allocations, and
+   * `shadowBlur = 20`.
    *
    * @private
+   * @param {!Array<number>} color Normalized RGB triple `[r, g, b]`.
+   * @return {!HTMLCanvasElement} Cached orb sprite canvas.
    */
-  startBackgroundLoop_() {
-    const tick = (now) => {
-      if (!document.hidden && this.vizMode_ !== 'none') {
-        if (this.vizMode_ === 'fog' && this.moodShader_) {
-          if (now - this.lastFogFrameMs_ >= 33) {
-            this.lastFogFrameMs_ = now;
-            this.renderFogFrame_(now);
-          }
-        } else if (this.vizMode_ === 'mist' && this.mist_) {
-          this.mist_.render(now);
-        } else if (this.vizMode_ === 'lava' && this.lavaCtx_) {
-          const dt = this.lastBgFrameMs_ > 0 ?
-              Math.min(100, now - this.lastBgFrameMs_) :
-              16;
-          this.renderLavaFrame_(now, dt);
-        }
-      }
-      this.lastBgFrameMs_ = now;
-      this.bgRafId_ = requestAnimationFrame(tick);
-    };
-    this.bgRafId_ = requestAnimationFrame(tick);
+  getLavaSprite_(color) {
+    const r = Math.floor(Math.max(0, Math.min(1, color[0])) * 255);
+    const g = Math.floor(Math.max(0, Math.min(1, color[1])) * 255);
+    const b = Math.floor(Math.max(0, Math.min(1, color[2])) * 255);
+    const key = `${r},${g},${b}`;
+    const existing = this.lavaSprites_.get(key);
+    if (existing) {
+      return existing;
+    }
+
+    const canvas = this.createCanvas_();
+    canvas.width = LAVA_SPRITE_SIZE;
+    canvas.height = LAVA_SPRITE_SIZE;
+    const sctx = canvas.getContext('2d');
+    if (sctx) {
+      const half = LAVA_SPRITE_SIZE / 2;
+      const grad = sctx.createRadialGradient(half, half, 0, half, half, half);
+      grad.addColorStop(0.0, `rgba(${r}, ${g}, ${b}, 1.0)`);
+      grad.addColorStop(0.42, `rgba(${Math.floor(r * 0.9)}, ` +
+          `${Math.floor(g * 0.9)}, ${Math.floor(b * 0.9)}, 0.80)`);
+      grad.addColorStop(0.74, `rgba(${Math.floor(r * 0.85)}, ` +
+          `${Math.floor(g * 0.85)}, ${Math.floor(b * 0.85)}, 0.22)`);
+      grad.addColorStop(1.0, `rgba(${Math.floor(r * 0.78)}, ` +
+          `${Math.floor(g * 0.78)}, ${Math.floor(b * 0.78)}, 0.0)`);
+      sctx.fillStyle = grad;
+      sctx.fillRect(0, 0, LAVA_SPRITE_SIZE, LAVA_SPRITE_SIZE);
+    }
+    this.lavaSprites_.set(key, canvas);
+    return canvas;
   }
 
   /**
@@ -1142,6 +1572,9 @@ export class InfiniteJukeboxViz {
    * @param {number} now Current `performance.now()` timestamp.
    */
   renderFogFrame_(now) {
+    if (!this.moodShader_) {
+      return;
+    }
     const smoothing = 0.85;
     const elapsedSec = Math.max(0, (now - this.lastBeatAtMs_) / 1000);
     const progress = Math.min(1, elapsedSec / this.currentBeatDuration_);
@@ -1189,8 +1622,7 @@ export class InfiniteJukeboxViz {
     }
 
     // Smoothly decay the section-transition novelty pulse (~0.8s tail) so
-    // section switches produce a visible atmospheric swell rather than a single
-    // 33 ms blink.
+    // section switches produce a visible atmospheric swell.
     this.fogNovelty_ = Math.max(novelty, this.fogNovelty_ * 0.90);
 
     this.moodShader_.render(
@@ -1202,7 +1634,8 @@ export class InfiniteJukeboxViz {
   }
 
   /**
-   * Steps blob buoyancy/wobble physics and draws glowing Lava Lamp blobs.
+   * Steps blob buoyancy/wobble physics and stamps pre-rendered Lava Lamp orb
+   * sprites at 30 FPS, skipping idle clears when no blobs are alive.
    *
    * @private
    * @param {number} now Current `performance.now()` timestamp.
@@ -1212,6 +1645,15 @@ export class InfiniteJukeboxViz {
     const ctx = this.lavaCtx_;
     const w = this.width_;
     const h = this.height_;
+
+    if (this.blobs_.length === 0) {
+      if (this.lavaHasDrawn_) {
+        ctx.clearRect(0, 0, w, h);
+        this.lavaHasDrawn_ = false;
+      }
+      return;
+    }
+
     ctx.clearRect(0, 0, w, h);
 
     let writeIdx = 0;
@@ -1227,34 +1669,15 @@ export class InfiniteJukeboxViz {
       const px = blob.x * w;
       const py = blob.y * h;
       const breath = 1.0 + 0.1 * Math.sin(now * 0.003 + blob.breathPhase);
-      const r = blob.radius * breath;
-      if (py < -r || py > h + r) {
+      const haloR = blob.radius * breath * LAVA_HALO_SCALE;
+      if (py < -haloR || py > h + haloR) {
         continue;
       }
 
-      const [cr, cg, cb] = blob.color;
-      const grad = ctx.createRadialGradient(px, py, 0, px, py, r);
-      grad.addColorStop(
-          0, `rgba(${Math.floor(cr * 255)}, ${Math.floor(cg * 255)}, ` +
-             `${Math.floor(cb * 255)}, 1)`);
-      grad.addColorStop(
-          0.5, `rgba(${Math.floor(cr * 230)}, ${Math.floor(cg * 230)}, ` +
-               `${Math.floor(cb * 230)}, 0.8)`);
-      grad.addColorStop(
-          1, `rgba(${Math.floor(cr * 200)}, ${Math.floor(cg * 200)}, ` +
-             `${Math.floor(cb * 200)}, 0)`);
-
-      ctx.save();
-      ctx.shadowBlur = 20;
-      ctx.shadowColor =
-          `rgba(${Math.floor(cr * 255)}, ${Math.floor(cg * 255)}, ` +
-          `${Math.floor(cb * 255)}, 0.5)`;
-      ctx.beginPath();
-      ctx.arc(px, py, r, 0, Math.PI * 2);
-      ctx.fillStyle = grad;
-      ctx.fill();
-      ctx.restore();
+      const sprite = this.getLavaSprite_(blob.color);
+      ctx.drawImage(sprite, px - haloR, py - haloR, haloR * 2, haloR * 2);
     }
     this.blobs_.length = writeIdx;
+    this.lavaHasDrawn_ = writeIdx > 0;
   }
 }

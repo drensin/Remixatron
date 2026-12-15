@@ -72,6 +72,12 @@ struct LibrarySubmitRequest {
     id: String,
 }
 
+#[derive(Deserialize, Default)]
+struct ReanalyzeTrackRequest {
+    #[serde(default)]
+    source_url: Option<String>,
+}
+
 #[derive(Serialize)]
 struct LibraryListResponse {
     enabled: bool,
@@ -89,6 +95,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     let mutating_json_routes = Router::new()
         .route("/api/tracks/url", post(handle_submit_url))
         .route("/api/tracks/library", post(handle_submit_library))
+        .route(
+            "/api/tracks/:track_id/reanalyze",
+            post(handle_reanalyze_track),
+        )
         .route("/api/favorites", post(handle_upsert_favorite))
         .route("/api/favorites/:track_id", delete(handle_delete_favorite))
         .route("/api/jobs/:job_id", delete(handle_cancel_job))
@@ -513,6 +523,36 @@ async fn handle_submit_library(
             )
             .await,
     )
+}
+
+/// `POST /api/tracks/:track_id/reanalyze` - queues a Gemini-only section
+/// re-analysis reusing the cached BeatThis beat/bar grid.
+async fn handle_reanalyze_track(
+    State(state): State<Arc<AppState>>,
+    AxumPath(track_id): AxumPath<String>,
+    payload: Result<Json<ReanalyzeTrackRequest>, JsonRejection>,
+) -> Response {
+    if !is_valid_track_id(&track_id) {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TRACK_ID",
+            "Track ID must be a 64-character lowercase hex SHA-256.",
+        );
+    }
+    let Json(req) = match payload {
+        Ok(p) => p,
+        Err(rej) => return json_rejection_response(rej),
+    };
+    let validated_url = match req.source_url {
+        Some(raw) if !raw.trim().is_empty() => match validate_http_url(&raw) {
+            Ok(u) => Some(u),
+            Err(e) => {
+                return err_response(StatusCode::BAD_REQUEST, "UNSUPPORTED_URL", e.to_string());
+            }
+        },
+        _ => None,
+    };
+    submit_response(state.jobs.submit_reanalyze(track_id, validated_url).await)
 }
 
 /// `GET /api/jobs/:job_id` - returns live JSON progress, metadata, and final

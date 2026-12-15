@@ -229,6 +229,33 @@ export class MoodShader {
 
     /** @private {number} Logical CSS height in pixels. */
     this.height_ = 1;
+
+    /** @private {number} Last backing-buffer scale ratio passed to resize(). */
+    this.dpr_ = 1;
+
+    /** @private {boolean} True while GPU WebGL2 context is temporarily lost. */
+    this.contextLost_ = false;
+
+    // Attach WebGL2 context lifecycle listeners once in the constructor so
+    // restoring a lost GPU context never accumulates duplicate listeners.
+    if (typeof this.canvas_.addEventListener === 'function') {
+      this.canvas_.addEventListener('webglcontextlost', (event) => {
+        if (event && typeof event.preventDefault === 'function') {
+          event.preventDefault();
+        }
+        this.contextLost_ = true;
+        this.program_ = null;
+        this.vao_ = null;
+        this.vbo_ = null;
+        this.uniforms_ = {};
+      });
+      this.canvas_.addEventListener('webglcontextrestored', () => {
+        this.contextLost_ = false;
+        if (this.tryInitWebGL2_()) {
+          this.resize(this.width_, this.height_, this.dpr_);
+        }
+      });
+    }
   }
 
   /**
@@ -332,14 +359,15 @@ export class MoodShader {
   resize(width, height, dpr) {
     this.width_ = Math.max(1, width);
     this.height_ = Math.max(1, height);
-    const w = Math.max(1, Math.floor(this.width_ * dpr));
-    const h = Math.max(1, Math.floor(this.height_ * dpr));
+    this.dpr_ = Number.isFinite(dpr) && dpr > 0 ? dpr : 1;
+    const w = Math.max(1, Math.floor(this.width_ * this.dpr_));
+    const h = Math.max(1, Math.floor(this.height_ * this.dpr_));
     this.canvas_.width = w;
     this.canvas_.height = h;
-    if (this.gl_) {
+    if (this.gl_ && !this.contextLost_) {
       this.gl_.viewport(0, 0, w, h);
     } else if (this.ctx2d_) {
-      this.ctx2d_.setTransform(dpr, 0, 0, dpr, 0, 0);
+      this.ctx2d_.setTransform(this.dpr_, 0, 0, this.dpr_, 0, 0);
     }
   }
 
@@ -353,6 +381,9 @@ export class MoodShader {
    * @param {number} novelty Section-transition novelty flash in [0, 1].
    */
   render(time, energy, centroid, color, novelty) {
+    if (this.contextLost_) {
+      return;
+    }
     if (this.gl_ && this.program_) {
       const gl = this.gl_;
       gl.useProgram(this.program_);

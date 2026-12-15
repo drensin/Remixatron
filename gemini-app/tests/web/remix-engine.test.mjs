@@ -11,6 +11,13 @@ import test from 'node:test';
 
 import {RemixAudioPlayer} from '../../web/js/audio-player.js';
 import {
+  DEFAULT_TRACK_SETTINGS,
+  loadTrackSettings,
+  sanitizeTrackSettings,
+  saveTrackSettings,
+} from '../../web/js/main.js';
+import {MistEffect} from '../../web/js/mist.js';
+import {
   buildJumpGraph,
   buildVizPayload,
   computeBeatAcousticFeatures,
@@ -26,7 +33,11 @@ import {
   snapSectionsToDownbeats,
   stepJukeboxPolicy,
 } from '../../web/js/remix-engine.js';
-import {computeRingHitBeat} from '../../web/js/viz.js';
+import {
+  computeRingHitBeat,
+  computeWaveformBarSegments,
+  InfiniteJukeboxViz,
+} from '../../web/js/viz.js';
 
 /**
  * Generates synthetic mono sine audio for acoustic feature and guard tests.
@@ -94,16 +105,6 @@ function createFakeAudioContext() {
         },
         connect() {},
         disconnect() {},
-      };
-    },
-    createAnalyser() {
-      return {
-        fftSize: 256,
-        frequencyBinCount: 128,
-        connect() {},
-        getByteFrequencyData(arr) {
-          arr.fill(64);
-        },
       };
     },
     createBufferSource() {
@@ -647,3 +648,323 @@ test('snapSectionsToDownbeats acoustically snaps 1-bar drifted twins', () => {
   assert.equal(byId.get('c3').end, 38);
   assert.equal(byId.get('outro').start, 38);
 });
+
+/**
+ * Creates a lightweight fake HTMLCanvasElement + 2D context for Node tests.
+ *
+ * @param {number=} width Logical CSS width.
+ * @param {number=} height Logical CSS height.
+ * @return {!Object} Fake canvas recording draw calls and state transitions.
+ */
+function createFakeCanvas(width = 800, height = 600) {
+  let shadowBlurVal = 0;
+  let globalAlphaVal = 1;
+  const stats = {
+    clearRects: 0,
+    strokes: 0,
+    arcs: 0,
+    drawImages: 0,
+    fillTexts: [],
+    shadowBlurMax: 0,
+    invalidAlphaWrites: 0,
+    gradientsCreated: 0,
+  };
+  const ctx = {
+    lineCap: 'butt',
+    lineWidth: 1,
+    strokeStyle: '#000',
+    fillStyle: '#000',
+    font: '',
+    textAlign: 'left',
+    textBaseline: 'alphabetic',
+    globalCompositeOperation: 'source-over',
+    get shadowBlur() {
+      return shadowBlurVal;
+    },
+    set shadowBlur(v) {
+      shadowBlurVal = v;
+      if (v > stats.shadowBlurMax) {
+        stats.shadowBlurMax = v;
+      }
+    },
+    get globalAlpha() {
+      return globalAlphaVal;
+    },
+    set globalAlpha(v) {
+      if (typeof v === 'number' && v >= 0 && v <= 1) {
+        globalAlphaVal = v;
+      } else {
+        stats.invalidAlphaWrites += 1;
+      }
+    },
+    setTransform() {},
+    save() {},
+    restore() {},
+    clearRect() {
+      stats.clearRects += 1;
+    },
+    fillRect() {},
+    beginPath() {},
+    closePath() {},
+    moveTo() {},
+    lineTo() {},
+    arc() {
+      stats.arcs += 1;
+    },
+    arcTo() {},
+    quadraticCurveTo() {},
+    stroke() {
+      stats.strokes += 1;
+    },
+    fill() {},
+    drawImage() {
+      stats.drawImages += 1;
+    },
+    measureText(text) {
+      return {width: String(text).length * 7};
+    },
+    fillText(text) {
+      stats.fillTexts.push(String(text));
+    },
+    createRadialGradient() {
+      stats.gradientsCreated += 1;
+      return {addColorStop() {}};
+    },
+  };
+  return {
+    width,
+    height,
+    style: {display: 'block', cursor: 'default'},
+    parentElement: {
+      getBoundingClientRect() {
+        return {left: 0, top: 0, width, height};
+      },
+    },
+    getBoundingClientRect() {
+      return {left: 0, top: 0, width, height};
+    },
+    getContext(kind) {
+      return kind === '2d' ? ctx : null;
+    },
+    ctx,
+    stats,
+  };
+}
+
+test('computeWaveformBarSegments handles boundaries, gaps, and empty input',
+    () => {
+      const segs = [
+        {start_time: 1.0, end_time: 5.0},
+        {start_time: 5.0, end_time: 10.0},
+      ];
+      // 10 bars over 10s => bar times 0, 1, 2, 3, 4, 5, 6, 7, 8, 9.
+      // Bar 0 (0s) is in a leading gap; bar 5 (5.0s) belongs to segment 1.
+      const {ranges, inSegMask} = computeWaveformBarSegments(10, 10, segs);
+      assert.equal(inSegMask[0], 0);
+      assert.deepEqual(ranges[0], {startBar: 1, endBar: 5});
+      assert.deepEqual(ranges[1], {startBar: 5, endBar: 10});
+
+      const empty = computeWaveformBarSegments(0, 10, segs);
+      assert.equal(empty.inSegMask.length, 0);
+      assert.deepEqual(empty.ranges, [
+        {startBar: 0, endBar: 0},
+        {startBar: 0, endBar: 0},
+      ]);
+    });
+
+test('RemixAudioPlayer runs without createAnalyser and returns zero energy',
+    async () => {
+      const fakeCtx = createFakeAudioContext();
+      assert.equal('createAnalyser' in fakeCtx, false);
+      const player = new RemixAudioPlayer({
+        createAudioContext: () => fakeCtx,
+        useTimerWorker: false,
+      });
+      const beats = [
+        {index: 0, start: 0.0, end: 0.5, duration: 0.5, isDownbeat: true,
+          sectionIndex: 0, jumps: []},
+        {index: 1, start: 0.5, end: 1.0, duration: 0.5, isDownbeat: false,
+          sectionIndex: 0, jumps: []},
+      ];
+      player.loadTrack(fakeCtx.createBuffer(1, 22050 * 4, 22050), beats, 1);
+      await player.play();
+      const snap = player.getSnapshot();
+      assert.equal(snap.isPlaying, true);
+      assert.equal(snap.energy, 0);
+      player.stop();
+    });
+
+test('InfiniteJukeboxViz keeps static base, zero blur, and clean transitions',
+    () => {
+      const jukeboxCanvas = createFakeCanvas(800, 600);
+      const syncOverlay = createFakeCanvas(800, 600);
+      const lavaCanvas = createFakeCanvas(800, 600);
+      const viz = new InfiniteJukeboxViz(jukeboxCanvas, {
+        syncOverlay,
+        lavaCanvas,
+        bgShaderCanvas: null,
+        createCanvas: () => createFakeCanvas(128, 128),
+      });
+
+      const payload = {
+        duration: 8.0,
+        segments: [
+          {start_time: 0.0, end_time: 4.0, label: 0, displayLabel: 'Verse 1'},
+          {start_time: 4.0, end_time: 8.0, label: 1, displayLabel: 'Chorus 1'},
+        ],
+        beats: [
+          {start: 0.0, duration: 0.5, segment: 0, cluster: 0, energy: 0.6,
+            centroid: 0.5, novelty: 0, jump_candidates: [4]},
+          {start: 0.5, duration: 0.5, segment: 0, cluster: 0, energy: 0.6,
+            centroid: 0.5, novelty: 0, jump_candidates: []},
+          {start: 4.0, duration: 0.5, segment: 1, cluster: 1, energy: 0.8,
+            centroid: 0.7, novelty: 1, jump_candidates: [0]},
+        ],
+      };
+      const waveform = new Float32Array(72).fill(0.5);
+
+      const clearsBeforeLoad = jukeboxCanvas.stats.clearRects;
+      viz.setData(payload, waveform);
+      // Single base rebuild for combined setData(payload, waveform).
+      assert.equal(jukeboxCanvas.stats.clearRects, clearsBeforeLoad + 1);
+      assert.equal(jukeboxCanvas.stats.shadowBlurMax, 0);
+
+      // Pre-play (activeSegmentIndex === -1, activeBeatIndex === -1) must
+      // illuminate all segments and waveform bars on #sync-overlay.
+      assert.equal(viz.needsOverlayRender(), true);
+      viz.renderSyncOverlay(100, 0);
+      assert.equal(viz.needsOverlayRender(), false);
+      assert.ok(syncOverlay.stats.arcs >= 2);
+      assert.equal(syncOverlay.stats.shadowBlurMax, 0);
+
+      // Section switch via onBeat must NOT redraw #jukebox-canvas at all.
+      const clearsAfterLoad = jukeboxCanvas.stats.clearRects;
+      viz.onBeat(0, 0, 1, 16);
+      viz.onBeat(2, 1, 2, 16);
+      assert.equal(jukeboxCanvas.stats.clearRects, clearsAfterLoad);
+      viz.renderSyncOverlay(200, 4.0);
+      assert.equal(syncOverlay.stats.shadowBlurMax, 0);
+      assert.ok(syncOverlay.stats.fillTexts.includes('Chorus 1'));
+
+      // Live Loose <-> Strict toggle calls setData without optWaveform and
+      // must preserve waveformEnvelope_ and mark overlay dirty.
+      const strokesBeforeToggle = jukeboxCanvas.stats.strokes;
+      viz.setData(payload);
+      assert.ok(jukeboxCanvas.stats.strokes > strokesBeforeToggle);
+      assert.equal(viz.needsOverlayRender(), true);
+
+      // setPlaying transition marks overlay dirty once, then settles.
+      viz.renderSyncOverlay(300, 4.1);
+      assert.equal(viz.needsOverlayRender(), false);
+      viz.setPlaying(true);
+      assert.equal(viz.needsOverlayRender(), true);
+      viz.renderSyncOverlay(320, 4.12);
+      viz.setPlaying(false);
+      assert.equal(viz.needsOverlayRender(), true);
+      viz.renderSyncOverlay(340, 4.12);
+      assert.equal(viz.needsOverlayRender(), false);
+
+      // Switching from Lava Lamp to Mist clears #lava-lamp so no stale blobs
+      // remain frozen on the shared canvas.
+      viz.setPlaying(true);
+      viz.setVizMode('lava');
+      for (let i = 0; i < 4; i++) {
+        viz.onBeat(0, 0, i, 16);
+      }
+      viz.renderBackground(1000);
+      assert.ok(lavaCanvas.stats.drawImages >= 1);
+      const lavaClearsBeforeSwitch = lavaCanvas.stats.clearRects;
+      viz.setVizMode('mist');
+      assert.ok(lavaCanvas.stats.clearRects > lavaClearsBeforeSwitch);
+
+      viz.clear();
+      assert.equal(viz.needsOverlayRender(), false);
+    });
+
+test('MistEffect caches sprites, clamps fade, resets alpha, skips idle clears',
+    () => {
+      const targetCanvas = createFakeCanvas(400, 300);
+      let spritesCreated = 0;
+      const mist = new MistEffect(targetCanvas.ctx, 400, 300, {
+        createCanvas: () => {
+          spritesCreated += 1;
+          return createFakeCanvas(128, 128);
+        },
+      });
+
+      // Empty render before anything was drawn must not clear the canvas.
+      mist.render(1000);
+      assert.equal(targetCanvas.stats.clearRects, 0);
+
+      // Spawning two clouds with the same color reuses one cached sprite, and
+      // rendering with nowMs < birthTime clamps fade cleanly to [0, 1].
+      mist.spawn([0.0, 0.8, 1.0], 1050);
+      mist.spawn([0.0, 0.8, 1.0], 1060);
+      mist.render(1040);
+      assert.equal(spritesCreated, 1);
+      assert.equal(targetCanvas.stats.drawImages, 2);
+      assert.equal(targetCanvas.stats.invalidAlphaWrites, 0);
+      assert.equal(targetCanvas.ctx.globalAlpha, 1.0);
+      assert.equal(targetCanvas.ctx.globalCompositeOperation, 'source-over');
+
+      // Once clouds expire, one final clear runs and subsequent empty renders
+      // do not touch clearRect.
+      const clearsBeforeExpire = targetCanvas.stats.clearRects;
+      mist.render(20000);
+      assert.equal(targetCanvas.stats.clearRects, clearsBeforeExpire + 1);
+      mist.render(21000);
+      assert.equal(targetCanvas.stats.clearRects, clearsBeforeExpire + 1);
+    });
+
+test('per-song browser settings isolate tracks, prune defaults, and sanitize',
+    () => {
+      const store = new Map();
+      const fakeStorage = {
+        getItem: (k) => (store.has(k) ? store.get(k) : null),
+        setItem: (k, v) => {
+          store.set(k, String(v));
+        },
+        removeItem: (k) => {
+          store.delete(k);
+        },
+      };
+
+      const trackA = 'a'.repeat(64);
+      const trackB = 'b'.repeat(64);
+
+      // Uncustomized songs start cleanly at defaults.
+      assert.deepEqual(
+          loadTrackSettings(trackA, fakeStorage), DEFAULT_TRACK_SETTINGS);
+      assert.deepEqual(
+          loadTrackSettings(trackB, fakeStorage), DEFAULT_TRACK_SETTINGS);
+
+      // Customizing track A never bleeds into track B.
+      saveTrackSettings(
+          trackA,
+          {bgMode: 'lava', remixStyle: 'strict', remixVariety: 'often'},
+          fakeStorage);
+      assert.deepEqual(loadTrackSettings(trackA, fakeStorage), {
+        bgMode: 'lava',
+        remixStyle: 'strict',
+        remixVariety: 'often',
+      });
+      assert.deepEqual(
+          loadTrackSettings(trackB, fakeStorage), DEFAULT_TRACK_SETTINGS);
+
+      // Resetting track A back to defaults removes its stored entry cleanly.
+      saveTrackSettings(trackA, DEFAULT_TRACK_SETTINGS, fakeStorage);
+      assert.deepEqual(
+          loadTrackSettings(trackA, fakeStorage), DEFAULT_TRACK_SETTINGS);
+      const rawMap = JSON.parse(
+          fakeStorage.getItem('remixatron.trackSettings.v1'));
+      assert.equal(trackA in rawMap, false);
+
+      // Invalid values sanitize safely back to defaults.
+      assert.deepEqual(
+          sanitizeTrackSettings({
+            bgMode: 'invalid',
+            remixStyle: 'chaos',
+            remixVariety: 'sometimes',
+          }),
+          DEFAULT_TRACK_SETTINGS);
+    });
