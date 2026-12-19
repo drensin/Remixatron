@@ -104,7 +104,8 @@ Remixatron watches that folder automatically. Whenever you drop a new audio file
 | `--ort-lib <PATH>` | Auto-detected | Explicit path to `libonnxruntime.so`, `libonnxruntime.dylib`, or `onnxruntime.dll`. |
 | `--backend <MODE>` | `auto` | Choose `auto` (prefer `agy`, then `GEMINI_API_KEY`), `agy`, or `api`. |
 | `--model <ID>` | `gemini-4-neon-medium` (`agy`) or `gemini-4-neon` (`api`) | Override the Gemini model ID (for example, `gemini-4-carbon` for lower-cost REST runs). |
-| `--ytdlp-cookies <BROWSER>` | *(off)* | Optional browser profile name (such as `chrome` or `firefox`) passed to `yt-dlp --cookies-from-browser` for sites that require sign-in. |
+| `--ytdlp-cookies <BROWSER>` | *(off)* | Use your signed-in browser (such as `chrome`, `firefox`, `safari`, or `edge`) when YouTube or another site asks you to sign in. |
+| `--ytdlp-cookies-file <PATH>` | *(off)* | Advanced: point `yt-dlp` at a saved cookies text file instead of a local browser. Useful only on remote Linux servers or cloud VMs that do not have a desktop browser installed. Cannot be combined with `--ytdlp-cookies`. |
 | `--max-cache-gb <GB>` | `10` | Maximum disk space (in GiB) kept for non-favorited cached tracks. Favorites are pinned and never evicted. |
 | `--max-duration-sec <SEC>` | `1200` | Maximum allowed song length in seconds (default 20 minutes). |
 | `--web-dir <PATH>` | *(embedded)* | Developer option to serve `web/` live from disk instead of the assets compiled into the binary. |
@@ -194,6 +195,22 @@ Remixatron fingerprints every song by a SHA-256 hash of its audio bytes. That ke
 ## Troubleshooting
 
 - **"Neither `agy` nor `GEMINI_API_KEY` is configured" -** Make sure `agy` is installed and on your `PATH`, or export `GEMINI_API_KEY` before launching `remixatron-server`.
+- **A YouTube link says "Sign in to confirm you're not a bot" -** Sometimes YouTube asks `yt-dlp` to prove a real signed-in person is requesting the video (this is rare on home Wi-Fi, and common on cloud servers).
+  - **On your home computer (easiest):** Restart Remixatron with your browser name so `yt-dlp` can reuse the YouTube account you are already signed into:
+    ```bash
+    ./remixatron-server --ytdlp-cookies chrome
+    ```
+    You can also use `firefox`, `safari`, or `edge` (on Windows, Firefox is usually the most reliable). On macOS, your computer may ask once for permission to read your browser's saved login data.
+  - **On a remote Linux server or cloud VM (no desktop browser):** You do not need any third-party browser extension. On your laptop or desktop where you are signed into YouTube, run `yt-dlp` once to save your YouTube login cookies into a text file:
+    ```bash
+    yt-dlp --cookies-from-browser chrome --cookies youtube-cookies.txt --skip-download "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    ```
+    Copy `youtube-cookies.txt` to a private folder on your server, lock down its permissions (`chmod 600 ~/youtube-cookies.txt` - it holds login cookies from that browser, so keep it out of shared folders), and start the server with:
+    ```bash
+    ./remixatron-server --ytdlp-cookies-file ~/youtube-cookies.txt
+    ```
+    YouTube eventually expires saved cookies. When that happens, re-run the laptop command and replace the file on the server - Remixatron picks up the updated file automatically on the next download with no restart needed.
+  - **Or skip YouTube links altogether:** You can always drag and drop MP3, M4A, WAV, or FLAC files straight into the player, or point `--music-dir` at a local music folder.
 - **A YouTube URL fails in the web UI -** Video platforms change frequently. Upgrade `yt-dlp` to the newest release (`yt-dlp -U` or `pipx upgrade yt-dlp`). If you have multiple copies of `yt-dlp`, Remixatron prefers `~/.local/bin/yt-dlp` over older `/usr/bin/yt-dlp` packages.
 - **Safari on iPhone or iPad says "Ready - tap Play to start" -** Mobile Safari only allows Web Audio playback right after a user tap. If analysis took longer than a few seconds, tap the highlighted Play button once to start the music.
 - **A newly added song does not appear in Music Library -** Click the **Music Library** button again (opening the menu checks the folder immediately) and verify the file is a supported audio format (`.mp3`, `.m4a`, `.wav`, `.flac`, `.ogg`, `.opus`, `.aac`, `.aiff`, or `.mp4`) and not a symlink.

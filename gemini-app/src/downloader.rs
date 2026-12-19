@@ -42,6 +42,41 @@ pub struct ToolVersions {
     pub agy_path: Option<PathBuf>,
 }
 
+/// Optional cookie authentication source forwarded to `yt-dlp`.
+///
+/// Supports either reading directly from a local desktop browser profile
+/// (`--cookies-from-browser`) or loading a Netscape-format `cookies.txt` file
+/// (`--cookies`) on headless servers and cloud VMs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum YtdlpCookies {
+    /// Browser profile name passed to `yt-dlp --cookies-from-browser`.
+    Browser(String),
+    /// Path to a Netscape-format `cookies.txt` file passed to `yt-dlp --cookies`.
+    File(PathBuf),
+}
+
+impl YtdlpCookies {
+    /// Appends the appropriate `yt-dlp` cookie CLI arguments onto `cmd`.
+    pub fn apply_to_command(&self, cmd: &mut Command) {
+        match self {
+            YtdlpCookies::Browser(browser) => {
+                cmd.arg("--cookies-from-browser").arg(browser);
+            }
+            YtdlpCookies::File(path) => {
+                cmd.arg("--cookies").arg(path);
+            }
+        }
+    }
+
+    /// Formats a safe, human-readable label for the startup health banner.
+    pub fn display_summary(&self) -> String {
+        match self {
+            YtdlpCookies::Browser(browser) => format!("browser ({browser})"),
+            YtdlpCookies::File(path) => format!("file ({})", path.display()),
+        }
+    }
+}
+
 /// Output captured from a bounded async subprocess execution.
 #[derive(Debug)]
 pub struct CommandCapture {
@@ -400,7 +435,7 @@ pub async fn download_audio_url<F, Fut>(
     raw_url: &str,
     temp_dir: &Path,
     max_duration_sec: u64,
-    cookies_browser: Option<&str>,
+    cookies: Option<&YtdlpCookies>,
     cancel: &CancellationToken,
     mut on_metadata: F,
 ) -> Result<DownloadedTrack>
@@ -439,8 +474,8 @@ where
         .arg("--no-playlist")
         .arg("--socket-timeout")
         .arg("15");
-    if let Some(browser) = cookies_browser {
-        meta_cmd.arg("--cookies-from-browser").arg(browser);
+    if let Some(cookie_src) = cookies {
+        cookie_src.apply_to_command(&mut meta_cmd);
     }
     meta_cmd.arg("--").arg(&url);
 
@@ -514,8 +549,8 @@ where
     if let Some(ff) = &ffmpeg_path {
         dl_cmd.arg("--ffmpeg-location").arg(ff);
     }
-    if let Some(browser) = cookies_browser {
-        dl_cmd.arg("--cookies-from-browser").arg(browser);
+    if let Some(cookie_src) = cookies {
+        cookie_src.apply_to_command(&mut dl_cmd);
     }
     dl_cmd
         .arg("-f")
@@ -562,7 +597,7 @@ pub async fn download_audio_only(
     raw_url: &str,
     temp_dir: &Path,
     max_duration_sec: u64,
-    cookies_browser: Option<&str>,
+    cookies: Option<&YtdlpCookies>,
     cancel: &CancellationToken,
 ) -> Result<PathBuf> {
     let url = validate_http_url(raw_url)?;
@@ -590,8 +625,8 @@ pub async fn download_audio_only(
     if let Some(ff) = &ffmpeg_path {
         dl_cmd.arg("--ffmpeg-location").arg(ff);
     }
-    if let Some(browser) = cookies_browser {
-        dl_cmd.arg("--cookies-from-browser").arg(browser);
+    if let Some(cookie_src) = cookies {
+        cookie_src.apply_to_command(&mut dl_cmd);
     }
     dl_cmd
         .arg("-f")
@@ -728,14 +763,22 @@ fn configure_ytdlp_env(cmd: &mut Command, ytdlp_path: &Path) {
         .env_remove("GEMINI_API_KEY");
 }
 
-/// Maps `yt-dlp` stderr text into structured error codes (`OUTDATED_YTDLP` for
-/// HTTP 403 / extractor / sign-in failures, or `DOWNLOAD_FAILED` otherwise).
-fn classify_ytdlp_error(stderr: &str) -> anyhow::Error {
+/// Maps `yt-dlp` stderr text into structured error codes (`YTDLP_AUTH_REQUIRED`
+/// for YouTube sign-in / cookie challenges, `OUTDATED_YTDLP` for HTTP 403 /
+/// extractor failures, or `DOWNLOAD_FAILED` otherwise).
+pub fn classify_ytdlp_error(stderr: &str) -> anyhow::Error {
     let trimmed = stderr.trim();
-    if trimmed.contains("403")
+    if trimmed.contains("Sign in to confirm")
+        || trimmed.contains("Use --cookies-from-browser or --cookies")
+    {
+        anyhow!(
+            "YTDLP_AUTH_REQUIRED: YouTube asked to verify sign-in for this server IP. \
+             Start remixatron-server with --ytdlp-cookies-file /path/to/cookies.txt \
+             (or --ytdlp-cookies chrome on a desktop), or upload the audio file directly."
+        )
+    } else if trimmed.contains("403")
         || trimmed.contains("HTTP Error")
         || trimmed.contains("Unable to extract")
-        || trimmed.contains("Sign in to confirm")
     {
         anyhow!("OUTDATED_YTDLP: {trimmed}")
     } else {

@@ -27,7 +27,7 @@ use crate::beat_tracker::bars::{build_downbeat_bar_table, unify_tempo_octave_fli
 use crate::beat_tracker::BeatTrackerBackend;
 use crate::cache::{canonicalize_url, AnalysisDocument, CacheStore, ANALYSIS_SCHEMA_VERSION};
 use crate::downloader::{
-    download_audio_only, download_audio_url, find_binary, transcode_browser_m4a,
+    download_audio_only, download_audio_url, find_binary, transcode_browser_m4a, YtdlpCookies,
 };
 use crate::gemini::GeminiBackend;
 
@@ -96,7 +96,7 @@ struct JobRecord {
 #[derive(Clone)]
 pub struct JobConfig {
     pub max_duration_sec: u64,
-    pub ytdlp_cookies: Option<String>,
+    pub ytdlp_cookies: Option<YtdlpCookies>,
 }
 
 /// Shared coordinator managing track analysis jobs, queue limits, and dedup.
@@ -525,7 +525,7 @@ impl JobManager {
                     &raw_url,
                     staging.path(),
                     self.config.max_duration_sec,
-                    self.config.ytdlp_cookies.as_deref(),
+                    self.config.ytdlp_cookies.as_ref(),
                     &cancel,
                 )
                 .await
@@ -663,7 +663,7 @@ impl JobManager {
                     &raw_url,
                     staging.path(),
                     self.config.max_duration_sec,
-                    self.config.ytdlp_cookies.as_deref(),
+                    self.config.ytdlp_cookies.as_ref(),
                     &cancel,
                 )
                 .await
@@ -702,7 +702,7 @@ impl JobManager {
             &raw_url,
             staging.path(),
             self.config.max_duration_sec,
-            self.config.ytdlp_cookies.as_deref(),
+            self.config.ytdlp_cookies.as_ref(),
             &cancel,
             move |early| {
                 let jobs_ref = Arc::clone(&jobs_ref);

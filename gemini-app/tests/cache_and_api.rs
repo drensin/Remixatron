@@ -19,7 +19,9 @@ use remixatron_server::beat_tracker::{BeatTrackOutput, BeatTrackerBackend};
 use remixatron_server::cache::{
     AnalysisDocument, CacheStore, FavoriteEntry, ANALYSIS_SCHEMA_VERSION,
 };
-use remixatron_server::downloader::{clean_title, validate_http_url, ToolVersions};
+use remixatron_server::downloader::{
+    classify_ytdlp_error, clean_title, validate_http_url, ToolVersions, YtdlpCookies,
+};
 use remixatron_server::gemini::agy::parse_agy_stdout;
 use remixatron_server::gemini::rest::redact_api_key;
 use remixatron_server::gemini::{GeminiBackend, RawGeminiSection};
@@ -1060,4 +1062,27 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
         .unwrap();
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
     assert_eq!(read_json(conflict).await["code"], "AUDIO_UNAVAILABLE");
+}
+
+#[test]
+fn ytdlp_cookies_and_signin_error_classification() {
+    let browser = YtdlpCookies::Browser("chrome".to_string());
+    assert_eq!(browser.display_summary(), "browser (chrome)");
+
+    let file = YtdlpCookies::File(std::path::PathBuf::from("/tmp/cookies.txt"));
+    assert_eq!(file.display_summary(), "file (/tmp/cookies.txt)");
+
+    let auth_err = classify_ytdlp_error(
+        "ERROR: [youtube] OPf0YbXqDm0: Sign in to confirm you're not a bot. \
+         Use --cookies-from-browser or --cookies for the authentication.",
+    )
+    .to_string();
+    assert!(auth_err.starts_with("YTDLP_AUTH_REQUIRED:"));
+    assert!(auth_err.contains("--ytdlp-cookies-file"));
+
+    let forbidden_err = classify_ytdlp_error("ERROR: HTTP Error 403: Forbidden").to_string();
+    assert!(forbidden_err.starts_with("OUTDATED_YTDLP:"));
+
+    let generic_err = classify_ytdlp_error("ERROR: Video unavailable").to_string();
+    assert!(generic_err.starts_with("DOWNLOAD_FAILED:"));
 }

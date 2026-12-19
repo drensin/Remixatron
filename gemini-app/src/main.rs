@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 use remixatron_server::api::{build_router, AppState};
 use remixatron_server::beat_tracker::{init_ort_runtime, resolve_models_dir, BeatTrackerBackend};
 use remixatron_server::cache::CacheStore;
-use remixatron_server::downloader::probe_external_tools;
+use remixatron_server::downloader::{probe_external_tools, YtdlpCookies};
 use remixatron_server::gemini::GeminiBackend;
 use remixatron_server::jobs::{JobConfig, JobManager};
 use remixatron_server::library::MusicLibrary;
@@ -79,8 +79,13 @@ struct Cli {
     model: Option<String>,
 
     /// Opt-in browser name for `yt-dlp --cookies-from-browser` (disabled by default).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "ytdlp_cookies_file")]
     ytdlp_cookies: Option<String>,
+
+    /// Opt-in Netscape `cookies.txt` file path for `yt-dlp --cookies` (ideal
+    /// for headless servers and cloud VMs without a local desktop browser).
+    #[arg(long, conflicts_with = "ytdlp_cookies")]
+    ytdlp_cookies_file: Option<PathBuf>,
 
     /// Maximum disk cache budget in GiB for non-favorited tracks.
     #[arg(long, default_value_t = 10)]
@@ -183,6 +188,7 @@ fn main() -> Result<()> {
     // 3. Probe external tools (yt-dlp, ffmpeg, agy) and select Gemini backend.
     let tools = probe_external_tools();
     let gemini = select_gemini_backend(cli.backend, cli.model.as_deref(), tools.agy_path.clone())?;
+    let ytdlp_cookies = resolve_ytdlp_cookies(cli.ytdlp_cookies, cli.ytdlp_cookies_file)?;
 
     // 4. Scan optional read-only --music-dir without following symlinks.
     let library = match cli.music_dir.as_deref() {
@@ -213,6 +219,9 @@ fn main() -> Result<()> {
         tools.ytdlp_version.as_deref().unwrap_or("missing"),
         tools.ffmpeg_version.as_deref().unwrap_or("missing")
     );
+    if let Some(ref cookie_src) = ytdlp_cookies {
+        println!("yt-dlp Auth  : {}", cookie_src.display_summary());
+    }
     if library.is_enabled() {
         println!("Music Library: {} tracks indexed", library.list().len());
     }
@@ -242,7 +251,7 @@ fn main() -> Result<()> {
             gemini,
             JobConfig {
                 max_duration_sec: cli.max_duration_sec,
-                ytdlp_cookies: cli.ytdlp_cookies,
+                ytdlp_cookies,
             },
             root_cancel.clone(),
         ));
@@ -292,6 +301,47 @@ fn main() -> Result<()> {
 
         serve_res
     })
+}
+
+/// Resolves and validates the optional `yt-dlp` cookie authentication source
+/// from `--ytdlp-cookies` or `--ytdlp-cookies-file`.
+fn resolve_ytdlp_cookies(
+    browser: Option<String>,
+    file_path: Option<PathBuf>,
+) -> Result<Option<YtdlpCookies>> {
+    if let Some(raw_browser) = browser {
+        let trimmed = raw_browser.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("--ytdlp-cookies must not be empty"));
+        }
+        return Ok(Some(YtdlpCookies::Browser(trimmed.to_string())));
+    }
+    if let Some(path) = file_path {
+        let meta = std::fs::metadata(&path).with_context(|| {
+            format!(
+                "--ytdlp-cookies-file path does not exist or is unreadable: {}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(anyhow!(
+                "--ytdlp-cookies-file must point to a regular file: {}",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if meta.permissions().mode() & 0o077 != 0 {
+                tracing::warn!(
+                    path = %path.display(),
+                    "Cookies file is accessible by group/others; recommend running `chmod 600` on it."
+                );
+            }
+        }
+        return Ok(Some(YtdlpCookies::File(path)));
+    }
+    Ok(None)
 }
 
 /// Waits for `Ctrl+C` (`SIGINT`) or Unix `SIGTERM` to initiate graceful
