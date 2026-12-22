@@ -4,6 +4,7 @@
 //! cleanly before the multi-threaded Tokio runtime is constructed, avoiding
 //! multi-threaded environment mutation hazards.
 
+use std::io::{self, Write};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -165,11 +166,33 @@ fn select_gemini_backend(
     }
 }
 
+/// Fault-tolerant `io::Write` wrapper that discards terminal write failures
+/// (such as `EIO` / `os error 5` or `EPIPE` when an SSH session or PTY closes).
+///
+/// Without this wrapper, `tracing-subscriber` falls back to `eprintln!` when
+/// its writer fails, which panics background audio decoding tasks if the
+/// server's controlling terminal has disconnected.
+struct LossyWriter<W>(W);
+
+impl<W: Write> Write for LossyWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let _ = self.0.write_all(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let _ = self.0.flush();
+        Ok(())
+    }
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(|| LossyWriter(io::stderr()))
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info,ort=warn")),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+                tracing_subscriber::EnvFilter::new("info,ort=warn,symphonia=warn")
+            }),
         )
         .init();
 
@@ -284,7 +307,7 @@ fn main() -> Result<()> {
         let serve_res = axum::serve(listener, app)
             .with_graceful_shutdown(async move {
                 wait_for_shutdown_signal().await;
-                println!("\nShutting down Remixatron V4 cleanly...");
+                let _ = writeln!(io::stdout(), "\nShutting down Remixatron V4 cleanly...");
                 shutdown_token.cancel();
             })
             .await
@@ -368,5 +391,31 @@ async fn wait_for_shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Simulated closed-PTY writer that always returns `EIO` (`os error 5`).
+    struct FailingPtyWriter;
+
+    impl Write for FailingPtyWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::Error::from_raw_os_error(5))
+        }
+    }
+
+    #[test]
+    fn lossy_writer_swallows_closed_pty_eio_without_error() {
+        let mut writer = LossyWriter(FailingPtyWriter);
+        let written = writer.write(b"symphonia log line\n").unwrap();
+        assert_eq!(written, b"symphonia log line\n".len());
+        writer.flush().unwrap();
     }
 }
