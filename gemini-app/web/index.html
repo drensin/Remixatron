@@ -238,6 +238,31 @@
                     aria-checked="false" data-bg-mode="mist">Mist</button>
                 <button class="pill-btn" type="button" role="radio"
                     aria-checked="false" data-bg-mode="lava">Lava Lamp</button>
+                <button class="pill-btn" type="button" role="radio"
+                    aria-checked="false"
+                    data-bg-mode="custom">AI Visual</button>
+              </div>
+              <div id="custom-visual-controls"
+                  class="custom-visual-controls hidden">
+                <div id="shader-variant-row"
+                    class="pill-row shader-variant-row hidden"
+                    role="radiogroup"
+                    aria-label="AI Visual Preset">
+                  <button class="pill-btn active" type="button" role="radio"
+                      aria-checked="true" data-shader-variant="0">1</button>
+                  <button class="pill-btn" type="button" role="radio"
+                      aria-checked="false" data-shader-variant="1">2</button>
+                  <button class="pill-btn" type="button" role="radio"
+                      aria-checked="false" data-shader-variant="2">3</button>
+                </div>
+                <div id="track-shader-hint" class="settings-hint"></div>
+                <button
+                    id="regen-shader-btn"
+                    class="settings-action-btn"
+                    type="button"
+                    disabled>
+                  <span id="regen-shader-btn-label">New Set</span>
+                </button>
               </div>
             </div>
 

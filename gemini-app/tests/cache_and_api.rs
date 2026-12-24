@@ -17,7 +17,8 @@ use tower::ServiceExt;
 use remixatron_server::api::{build_router, AppState};
 use remixatron_server::beat_tracker::{BeatTrackOutput, BeatTrackerBackend};
 use remixatron_server::cache::{
-    AnalysisDocument, CacheStore, FavoriteEntry, ANALYSIS_SCHEMA_VERSION,
+    AnalysisDocument, CacheStore, FavoriteEntry, ShaderDocument, ShaderVariant,
+    ANALYSIS_SCHEMA_VERSION, SHADER_SCHEMA_VERSION,
 };
 use remixatron_server::downloader::{
     classify_ytdlp_error, clean_title, validate_http_url, ToolVersions, YtdlpCookies,
@@ -1085,4 +1086,320 @@ fn ytdlp_cookies_and_signin_error_classification() {
 
     let generic_err = classify_ytdlp_error("ERROR: Video unavailable").to_string();
     assert!(generic_err.starts_with("DOWNLOAD_FAILED:"));
+}
+
+#[tokio::test]
+async fn shader_endpoint_caching_cooldown_repair_and_validation() {
+    let (app, tmp) = build_test_app(None);
+
+    // Seed a valid cached analysis.json so POST /api/tracks/:id/shader has a
+    // real track context without running BeatThis.
+    let track_id = "1".repeat(64);
+    let track_dir = tmp.path().join("cache").join(&track_id);
+    fs::create_dir_all(&track_dir).unwrap();
+    let analysis_doc = AnalysisDocument {
+        schema_version: ANALYSIS_SCHEMA_VERSION,
+        track_id: track_id.clone(),
+        title: "Sledgehammer".to_string(),
+        artist: "Peter Gabriel".to_string(),
+        duration_sec: 292.0,
+        has_art: false,
+        audio_ext: "mp3".to_string(),
+        ephemeral_audio: false,
+        backend: "mock".to_string(),
+        model_used: "mock-gemini".to_string(),
+        beats: vec![0.0, 0.625, 1.25, 1.875],
+        downbeats: vec![0.0],
+        bars: Vec::new(),
+        sections: Vec::new(),
+    };
+    fs::write(
+        track_dir.join("analysis.json"),
+        serde_json::to_vec_pretty(&analysis_doc).unwrap(),
+    )
+    .unwrap();
+
+    let post_shader = |router: axum::Router, id: String, body: Value| async move {
+        router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/tracks/{id}/shader"))
+                    .header(HOST, "127.0.0.1:3030")
+                    .header(ORIGIN, "http://127.0.0.1:3030")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+
+    // 1. Malformed track_id -> 400 INVALID_TRACK_ID.
+    let bad_id = post_shader(app.clone(), "bad-id".to_string(), json!({})).await;
+    assert_eq!(bad_id.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read_json(bad_id).await["code"], "INVALID_TRACK_ID");
+
+    // 2. Invalid request combinations -> 400 INVALID_SHADER_REQUEST.
+    let force_and_repair = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"force": true, "repair_error": "ERROR: 0:1: syntax error"}),
+    )
+    .await;
+    assert_eq!(force_and_repair.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(force_and_repair).await["code"],
+        "INVALID_SHADER_REQUEST"
+    );
+
+    let force_and_prefetch = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"force": true, "prefetch": true}),
+    )
+    .await;
+    assert_eq!(force_and_prefetch.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(force_and_prefetch).await["code"],
+        "INVALID_SHADER_REQUEST"
+    );
+
+    let repair_idx_only =
+        post_shader(app.clone(), track_id.clone(), json!({"repair_index": 1})).await;
+    assert_eq!(repair_idx_only.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(repair_idx_only).await["code"],
+        "INVALID_SHADER_REQUEST"
+    );
+
+    let empty_repair = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_error": "   "}),
+    )
+    .await;
+    assert_eq!(empty_repair.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(empty_repair).await["code"],
+        "INVALID_SHADER_REQUEST"
+    );
+
+    let non_ascii_repair = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_error": "\u{1F525}\u{1F680}"}),
+    )
+    .await;
+    assert_eq!(non_ascii_repair.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(non_ascii_repair).await["code"],
+        "INVALID_SHADER_REQUEST"
+    );
+
+    let huge_repair = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_error": "x".repeat(1025)}),
+    )
+    .await;
+    assert_eq!(huge_repair.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        read_json(huge_repair).await["code"],
+        "INVALID_SHADER_REQUEST"
+    );
+
+    // 3. Unknown valid track_id -> 404 TRACK_NOT_FOUND.
+    let unknown = post_shader(app.clone(), "2".repeat(64), json!({})).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    assert_eq!(read_json(unknown).await["code"], "TRACK_NOT_FOUND");
+
+    // 4. Repair requested before any shader exists -> 404 SHADER_NOT_FOUND.
+    let missing_shader = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_error": "ERROR: 0:3: undeclared identifier"}),
+    )
+    .await;
+    assert_eq!(missing_shader.status(), StatusCode::NOT_FOUND);
+    assert_eq!(read_json(missing_shader).await["code"], "SHADER_NOT_FOUND");
+
+    // 5. Initial prefetch generation succeeds, writes 3-variant v2 shader.json,
+    // and sets Cache-Control: no-store.
+    let first = post_shader(app.clone(), track_id.clone(), json!({"prefetch": true})).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(
+        first
+            .headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let first_doc = read_json(first).await;
+    assert_eq!(first_doc["schema_version"], SHADER_SCHEMA_VERSION);
+    assert_eq!(first_doc["track_id"], track_id);
+    assert_eq!(first_doc["variants"].as_array().unwrap().len(), 3);
+    assert_eq!(first_doc["variants"][0]["repair_attempts"], 0);
+    assert!(track_dir.join("shader.json").is_file());
+
+    // 6. Second non-forced request returns the exact cached 3-variant set.
+    let cached = post_shader(app.clone(), track_id.clone(), json!({})).await;
+    assert_eq!(cached.status(), StatusCode::OK);
+    let cached_doc = read_json(cached).await;
+    assert_eq!(cached_doc["variants"], first_doc["variants"]);
+
+    // 7. Forced New Set generates 3 distinct new presets; immediate repeat hits
+    // the 5-second per-track cooldown (429 SHADER_COOLDOWN).
+    let reroll = post_shader(app.clone(), track_id.clone(), json!({"force": true})).await;
+    assert_eq!(reroll.status(), StatusCode::OK);
+    let reroll_doc = read_json(reroll).await;
+    assert_eq!(reroll_doc["variants"].as_array().unwrap().len(), 3);
+    assert_ne!(
+        reroll_doc["variants"][0]["theme_title"],
+        first_doc["variants"][0]["theme_title"]
+    );
+    assert_ne!(
+        reroll_doc["variants"][0]["glsl_body"],
+        first_doc["variants"][0]["glsl_body"]
+    );
+    assert_eq!(reroll_doc["variants"][0]["repair_attempts"], 0);
+
+    let cooldown = post_shader(app.clone(), track_id.clone(), json!({"force": true})).await;
+    assert_eq!(cooldown.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(read_json(cooldown).await["code"], "SHADER_COOLDOWN");
+
+    // 8. Out-of-range repair_index -> 400 INVALID_SHADER_REQUEST.
+    let bad_idx = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_index": 5, "repair_error": "ERROR: 0:4: syntax error"}),
+    )
+    .await;
+    assert_eq!(bad_idx.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(read_json(bad_idx).await["code"], "INVALID_SHADER_REQUEST");
+
+    // 9. Per-variant 1-shot WebGL compile repair updates ONLY repair_index=1,
+    // preserves its theme_title and sibling variants, and rejects a second
+    // repair of index 1 with 409 SHADER_REPAIR_LIMIT while index 0 still repairs.
+    let repaired = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_index": 1, "repair_error": "ERROR: 0:4: syntax error"}),
+    )
+    .await;
+    assert_eq!(repaired.status(), StatusCode::OK);
+    let repaired_doc = read_json(repaired).await;
+    assert_eq!(repaired_doc["variants"][1]["repair_attempts"], 1);
+    assert_eq!(
+        repaired_doc["variants"][1]["theme_title"],
+        reroll_doc["variants"][1]["theme_title"]
+    );
+    assert_ne!(
+        repaired_doc["variants"][1]["glsl_body"],
+        reroll_doc["variants"][1]["glsl_body"]
+    );
+    assert_eq!(repaired_doc["variants"][0], reroll_doc["variants"][0]);
+    assert_eq!(repaired_doc["variants"][2], reroll_doc["variants"][2]);
+
+    let limit_hit = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_index": 1, "repair_error": "ERROR: 0:5: syntax error"}),
+    )
+    .await;
+    assert_eq!(limit_hit.status(), StatusCode::CONFLICT);
+    assert_eq!(read_json(limit_hit).await["code"], "SHADER_REPAIR_LIMIT");
+
+    let repaired_zero = post_shader(
+        app.clone(),
+        track_id.clone(),
+        json!({"repair_index": 0, "repair_error": "ERROR: 0:2: syntax error"}),
+    )
+    .await;
+    assert_eq!(repaired_zero.status(), StatusCode::OK);
+    assert_eq!(
+        read_json(repaired_zero).await["variants"][0]["repair_attempts"],
+        1
+    );
+
+    // 10. Stale v1 schema_version on disk triggers a clean v2 regeneration.
+    let shader_path = track_dir.join("shader.json");
+    let mut stale: ShaderDocument =
+        serde_json::from_slice(&fs::read(&shader_path).unwrap()).unwrap();
+    stale.schema_version = 1;
+    fs::write(&shader_path, serde_json::to_vec_pretty(&stale).unwrap()).unwrap();
+
+    let regen = post_shader(app.clone(), track_id.clone(), json!({})).await;
+    assert_eq!(regen.status(), StatusCode::OK);
+    let regen_doc = read_json(regen).await;
+    assert_eq!(regen_doc["schema_version"], SHADER_SCHEMA_VERSION);
+    assert_eq!(regen_doc["variants"].as_array().unwrap().len(), 3);
+    assert_eq!(regen_doc["variants"][0]["repair_attempts"], 0);
+
+    // 11. Unconfigured Gemini backend returns 503 GEMINI_NOT_CONFIGURED.
+    let no_gem_tmp = tempfile::tempdir().unwrap();
+    let no_gem_cache = Arc::new(CacheStore::new(no_gem_tmp.path().to_path_buf(), 1).unwrap());
+    let no_gem_dir = no_gem_tmp.path().join("cache").join(&track_id);
+    fs::create_dir_all(&no_gem_dir).unwrap();
+    fs::write(
+        no_gem_dir.join("analysis.json"),
+        serde_json::to_vec_pretty(&analysis_doc).unwrap(),
+    )
+    .unwrap();
+    let no_gem_jobs = Arc::new(JobManager::new(
+        Arc::clone(&no_gem_cache),
+        BeatTrackerBackend::Mock(Arc::new(|_, _| {
+            Ok(BeatTrackOutput {
+                beats: vec![0.0],
+                downbeats: vec![0.0],
+            })
+        })),
+        GeminiBackend::None,
+        JobConfig {
+            max_duration_sec: 1200,
+            ytdlp_cookies: None,
+        },
+        CancellationToken::new(),
+    ));
+    let no_gem_app = build_router(Arc::new(AppState {
+        cache: Arc::clone(&no_gem_cache),
+        jobs: no_gem_jobs,
+        library: Arc::new(MusicLibrary::disabled()),
+        tools: ToolVersions {
+            ytdlp_version: None,
+            ffmpeg_version: None,
+            agy_path: None,
+        },
+        onnx_ready: true,
+        backend_name: "none".to_string(),
+        model_name: None,
+        web_dir_override: None,
+    }));
+    let no_gem_resp = post_shader(no_gem_app, track_id.clone(), json!({})).await;
+    assert_eq!(no_gem_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        read_json(no_gem_resp).await["code"],
+        "GEMINI_NOT_CONFIGURED"
+    );
+
+    // 12. save_shader against an evicted/missing track dir returns
+    // TRACK_NOT_FOUND and never creates an orphan directory on disk.
+    let evicted_id = "9".repeat(64);
+    let evicted_doc = ShaderDocument {
+        schema_version: SHADER_SCHEMA_VERSION,
+        track_id: evicted_id.clone(),
+        variants: vec![ShaderVariant {
+            theme_title: "Orphan Test".to_string(),
+            glsl_body: first_doc["variants"][0]["glsl_body"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+            repair_attempts: 0,
+        }],
+        backend: "mock".to_string(),
+        model_used: "mock-gemini".to_string(),
+    };
+    let save_err = no_gem_cache.save_shader(&evicted_doc).await.unwrap_err();
+    assert!(save_err.to_string().contains("TRACK_NOT_FOUND"));
+    assert!(!no_gem_cache.track_dir(&evicted_id).exists());
 }

@@ -36,14 +36,25 @@ const LEGACY_GLOBAL_PREF_KEYS = [
 const MAX_SAVED_TRACK_SETTINGS = 500;
 
 /** Allowed background mode values. */
-const VALID_BG_MODES = new Set(['none', 'fog', 'mist', 'lava']);
+const VALID_BG_MODES = new Set(['none', 'fog', 'mist', 'lava', 'custom']);
 
 /** Default gear settings applied to every track until customized locally. */
 export const DEFAULT_TRACK_SETTINGS = Object.freeze({
   bgMode: 'none',
   remixStyle: 'loose',
   remixVariety: 'balanced',
+  shaderVariant: 0,
 });
+
+/** Debounce delay before silently pre-generating AI visuals on track load. */
+const SHADER_PREFETCH_DELAY_MS = 3000;
+
+/** Error codes that disable silent background prefetch for this tab session. */
+const PREFETCH_DISABLE_CODES = new Set([
+  'GEMINI_NOT_CONFIGURED',
+  'AGY_AUTH_REQUIRED',
+  'QUOTA_EXHAUSTED',
+]);
 
 /** Human-readable hints for Remix Style setting. */
 const STYLE_HINTS = {
@@ -56,8 +67,12 @@ const STYLE_HINTS = {
  * values, falling back to `DEFAULT_TRACK_SETTINGS` for missing/invalid fields.
  *
  * @param {?Object|undefined} raw Unvalidated settings object.
- * @return {{bgMode: string, remixStyle: string, remixVariety: string}}
- *     Normalized settings bundle.
+ * @return {{
+ *   bgMode: string,
+ *   remixStyle: string,
+ *   remixVariety: string,
+ *   shaderVariant: number
+ * }} Normalized settings bundle.
  */
 export function sanitizeTrackSettings(raw) {
   const src = raw && typeof raw === 'object' ? raw : {};
@@ -70,7 +85,13 @@ export function sanitizeTrackSettings(raw) {
   const remixVariety = src.remixVariety in REMIX_VARIETY_PRESETS ?
       src.remixVariety :
       DEFAULT_TRACK_SETTINGS.remixVariety;
-  return {bgMode, remixStyle, remixVariety};
+  const shaderVariant =
+      Number.isInteger(src.shaderVariant) &&
+      src.shaderVariant >= 0 &&
+      src.shaderVariant <= 2 ?
+      src.shaderVariant :
+      DEFAULT_TRACK_SETTINGS.shaderVariant;
+  return {bgMode, remixStyle, remixVariety, shaderVariant};
 }
 
 /**
@@ -163,7 +184,8 @@ export function saveTrackSettings(trackId, settings, optStorage) {
   const isDefault =
       clean.bgMode === DEFAULT_TRACK_SETTINGS.bgMode &&
       clean.remixStyle === DEFAULT_TRACK_SETTINGS.remixStyle &&
-      clean.remixVariety === DEFAULT_TRACK_SETTINGS.remixVariety;
+      clean.remixVariety === DEFAULT_TRACK_SETTINGS.remixVariety &&
+      clean.shaderVariant === DEFAULT_TRACK_SETTINGS.shaderVariant;
 
   try {
     let map = {};
@@ -232,21 +254,39 @@ function formatTrackDisplay(title, artist) {
 }
 
 /**
+ * Extracts a structured `{code, message}` error payload from a failed HTTP
+ * response.
+ *
+ * @param {!Response} resp Fetch response object.
+ * @return {!Promise<{code: string, message: string}>} Structured API error.
+ */
+async function readApiErrorPayload(resp) {
+  try {
+    const body = await resp.json();
+    if (body && typeof body.message === 'string' && body.message.trim()) {
+      return {
+        code: typeof body.code === 'string' ? body.code : '',
+        message: body.message.trim(),
+      };
+    }
+  } catch {
+    // Fall back to HTTP status text.
+  }
+  return {
+    code: '',
+    message: `Server request failed (HTTP ${resp.status}).`,
+  };
+}
+
+/**
  * Extracts a human-readable error message from a failed HTTP response.
  *
  * @param {!Response} resp Fetch response object.
  * @return {!Promise<string>} User-facing error string.
  */
 async function readApiError(resp) {
-  try {
-    const body = await resp.json();
-    if (body && typeof body.message === 'string' && body.message.trim()) {
-      return body.message.trim();
-    }
-  } catch {
-    // Fall back to HTTP status text.
-  }
-  return `Server request failed (HTTP ${resp.status}).`;
+  const payload = await readApiErrorPayload(resp);
+  return payload.message;
 }
 
 /**
@@ -295,6 +335,11 @@ class RemixatronApp {
       iconFsExit: document.getElementById('icon-fs-exit'),
       settingsBtn: document.getElementById('settings-btn'),
       settingsPopover: document.getElementById('settings-popover'),
+      customVisualControls: document.getElementById('custom-visual-controls'),
+      shaderVariantRow: document.getElementById('shader-variant-row'),
+      regenShaderBtn: document.getElementById('regen-shader-btn'),
+      regenShaderBtnLabel: document.getElementById('regen-shader-btn-label'),
+      trackShaderHint: document.getElementById('track-shader-hint'),
       remixStyleHint: document.getElementById('remix-style-hint'),
       reanalyzeBtn: document.getElementById('reanalyze-btn'),
       reanalyzeBtnLabel: document.getElementById('reanalyze-btn-label'),
@@ -332,6 +377,35 @@ class RemixatronApp {
 
     /** @private {boolean} Whether the track just hot-swapped sections. */
     this.reanalyzeJustUpdated_ = false;
+
+    /** @private {?Object} Cached `ShaderDocument` (`variants[]`) for track. */
+    this.shaderDoc_ = null;
+
+    /** @private {number} Selected preset index `0..2` for current track. */
+    this.shaderVariant_ = DEFAULT_TRACK_SETTINGS.shaderVariant;
+
+    /** @private {number} Variant index currently compiled in WebGL2, or -1. */
+    this.compiledShaderVariant_ = -1;
+
+    /** @private {?number} 3-second debounce timer for silent prefetch. */
+    this.shaderPrefetchTimer_ = null;
+
+    /** @private {boolean} Session-scoped prefetch kill switch. */
+    this.shaderPrefetchDisabled_ = false;
+
+    /**
+     * Active shader HTTP request (batch fetch, forced New Set, or repair).
+     * @private {?{
+     *   kind: ('fetch'|'force'|'repair'),
+     *   prefetch: boolean,
+     *   controller: !AbortController,
+     *   promise: !Promise<!Object>
+     * }}
+     */
+    this.shaderRequest_ = null;
+
+    /** @private {number} Monotonic token guarding async shader activation. */
+    this.shaderActivationToken_ = 0;
 
     /** @private {?Object} Loaded track state for style toggle & favorites. */
     this.currentTrack_ = null;
@@ -371,7 +445,7 @@ class RemixatronApp {
 
     clearLegacyGlobalPrefs();
 
-    /** @private {'none'|'fog'|'mist'|'lava'} */
+    /** @private {'none'|'fog'|'mist'|'lava'|'custom'} */
     this.bgMode_ = DEFAULT_TRACK_SETTINGS.bgMode;
 
     /** @private {'loose'|'strict'} */
@@ -391,6 +465,7 @@ class RemixatronApp {
     this.viz_ = new InfiniteJukeboxViz(this.dom_.jukeboxCanvas, {
       onBeatClick: (beatIdx) => this.handleRingBeatClick_(beatIdx),
       canInteract: () => this.inPlayerView_ && Boolean(this.currentTrack_),
+      onCustomContextLoss: () => this.handleCustomShaderContextLoss_(),
     });
     this.viz_.setVizMode(this.bgMode_);
 
@@ -531,15 +606,19 @@ class RemixatronApp {
     d.settingsPopover.addEventListener('click', (e) => {
       e.stopPropagation();
       const btn = e.target.closest('button');
-      if (!btn) {
+      if (!btn || btn.disabled) {
         return;
       }
       if (btn.dataset.bgMode) {
         this.setBackgroundMode_(btn.dataset.bgMode);
+      } else if (btn.dataset.shaderVariant !== undefined) {
+        this.setShaderVariant_(Number.parseInt(btn.dataset.shaderVariant, 10));
       } else if (btn.dataset.remixStyle) {
         this.setRemixStyle_(btn.dataset.remixStyle);
       } else if (btn.dataset.remixVariety) {
         this.setRemixVariety_(btn.dataset.remixVariety);
+      } else if (btn.id === 'regen-shader-btn') {
+        this.handleRegenShaderClick_();
       } else if (btn.id === 'reanalyze-btn') {
         this.handleReanalyzeClick_();
       }
@@ -603,6 +682,7 @@ class RemixatronApp {
    */
   beginSession_() {
     this.cancelBackgroundReanalyze_();
+    this.resetShaderState_();
     this.activeSessionId_ += 1;
     if (this.abortController_) {
       this.abortController_.abort();
@@ -1027,6 +1107,11 @@ class RemixatronApp {
     const fadeHorizonSec = detectFadeOutTime(
         snapped.beats, channelData, audioBuffer.sampleRate, durationSec);
 
+    // Clear any previously compiled custom shader and cached preset set so a
+    // newly loaded track never inherits another song's GPU program.
+    this.resetShaderState_();
+    this.viz_.clearCustomShader();
+
     // Restore per-song local gear settings for this specific track (or clean
     // defaults if this song has never been customized on this browser).
     const resolvedTrackId = analysis.track_id || trackId;
@@ -1079,6 +1164,12 @@ class RemixatronApp {
     this.viz_.setData(vizPayload, waveform);
     this.lastRenderedBeat_ = -1;
 
+    // If the user saved AI Visual for this song, activate it immediately
+    // without waiting for the background prefetch debounce.
+    if (this.bgMode_ === 'custom') {
+      this.ensureCustomShaderForCurrentTrack_({force: false});
+    }
+
     this.player_.loadTrack(
         audioBuffer, snapped.beats, graph.loopGuardBeatIndex);
     this.player_.setJumpChance(REMIX_VARIETY_PRESETS[this.remixVariety_]);
@@ -1115,6 +1206,9 @@ class RemixatronApp {
       this.autoplayCheckTimer_ = null;
       checkAutoplay();
     }, 500);
+    if (this.bgMode_ !== 'custom') {
+      this.scheduleShaderPrefetch_(this.currentTrack_.trackId, sessionId);
+    }
     this.refreshFavorites_();
   }
 
@@ -1153,6 +1247,7 @@ class RemixatronApp {
    * @param {string} status Initial status text.
    */
   enterLoadingView_(title, status) {
+    this.resetShaderState_();
     this.inPlayerView_ = true;
     this.currentTrack_ = null;
     this.reanalyzeJustUpdated_ = false;
@@ -1213,6 +1308,7 @@ class RemixatronApp {
    * @private
    */
   returnToOnboarding_() {
+    this.resetShaderState_();
     this.inPlayerView_ = false;
     this.currentTrack_ = null;
     this.reanalyzeJustUpdated_ = false;
@@ -1372,12 +1468,20 @@ class RemixatronApp {
     const bpm = Math.round(
         (beat && beat.localBpm) || this.currentTrack_.medianBpm || 0);
     const statePrefix = snap.isPlaying ? '' : 'Paused - ';
-    const reanalyzeSuffix = this.reanalyzeStatusText_ ?
-        '  •  Re-analyzing...' :
+    const suffixes = [];
+    if (this.reanalyzeStatusText_) {
+      suffixes.push('Re-analyzing...');
+    }
+    const shaderStatus = this.getActiveShaderStatusText_();
+    if (shaderStatus) {
+      suffixes.push(shaderStatus);
+    }
+    const statusSuffix = suffixes.length > 0 ?
+        `  •  ${suffixes.join('  •  ')}` :
         '';
     const nextText = bpm > 0 ?
-        `${statePrefix}${secLabel}  •  ${bpm} BPM${reanalyzeSuffix}` :
-        `${statePrefix}${secLabel}${reanalyzeSuffix}`;
+        `${statePrefix}${secLabel}  •  ${bpm} BPM${statusSuffix}` :
+        `${statePrefix}${secLabel}${statusSuffix}`;
     this.setStatusText_(nextText);
   }
 
@@ -1394,6 +1498,7 @@ class RemixatronApp {
     this.bgMode_ = clean.bgMode;
     this.remixStyle_ = clean.remixStyle;
     this.remixVariety_ = clean.remixVariety;
+    this.shaderVariant_ = clean.shaderVariant;
     this.viz_.setVizMode(this.bgMode_);
     this.player_.setJumpChance(REMIX_VARIETY_PRESETS[this.remixVariety_]);
     this.applySettingsUi_();
@@ -1413,6 +1518,7 @@ class RemixatronApp {
       bgMode: this.bgMode_,
       remixStyle: this.remixStyle_,
       remixVariety: this.remixVariety_,
+      shaderVariant: this.shaderVariant_,
     });
   }
 
@@ -1420,16 +1526,701 @@ class RemixatronApp {
    * Updates the Background mode for the current track and saves it locally.
    *
    * @private
-   * @param {string} mode `'none' | 'fog' | 'mist' | 'lava'`.
+   * @param {string} mode `'none' | 'fog' | 'mist' | 'lava' | 'custom'`.
    */
   setBackgroundMode_(mode) {
-    if (!VALID_BG_MODES.has(mode)) {
+    if (!VALID_BG_MODES.has(mode) || mode === this.bgMode_) {
       return;
+    }
+    if (mode !== 'custom') {
+      // Leaving AI Visual cancels any active repair and invalidates pending
+      // activation callbacks, while allowing an already-started batch fetch or
+      // pending 3-second prefetch timer to finish quietly in the background.
+      this.shaderActivationToken_ += 1;
+      if (this.shaderRequest_ && this.shaderRequest_.kind === 'repair') {
+        const req = this.shaderRequest_;
+        this.shaderRequest_ = null;
+        req.controller.abort();
+      }
     }
     this.bgMode_ = mode;
     this.viz_.setVizMode(mode);
     this.persistCurrentTrackSettings_();
     this.applySettingsUi_();
+    if (this.currentTrack_) {
+      this.updateLiveStatus_(this.player_.getSnapshot());
+    }
+    if (mode === 'custom' && this.currentTrack_) {
+      this.ensureCustomShaderForCurrentTrack_({force: false});
+    }
+  }
+
+  /**
+   * Returns the live player status suffix for custom AI visuals when the user
+   * is actively viewing `AI Visual` mode, or `null` when idle or silent.
+   *
+   * @private
+   * @return {?string} Status label or null.
+   */
+  getActiveShaderStatusText_() {
+    if (this.bgMode_ !== 'custom' || !this.shaderRequest_) {
+      return null;
+    }
+    if (this.shaderRequest_.kind === 'repair') {
+      return 'Repairing visual...';
+    }
+    if (this.shaderRequest_.kind === 'force') {
+      return 'Creating new set...';
+    }
+    return 'Creating visuals...';
+  }
+
+  /**
+   * Returns the clamped preset index for the currently cached `shaderDoc_`.
+   *
+   * @private
+   * @return {number} Valid index within `0..variants.length - 1`, or `0`.
+   */
+  getEffectiveShaderVariant_() {
+    const variants = this.shaderDoc_ && this.shaderDoc_.variants;
+    if (!Array.isArray(variants) || variants.length === 0) {
+      return 0;
+    }
+    return Math.max(0, Math.min(this.shaderVariant_, variants.length - 1));
+  }
+
+  /**
+   * Returns true if a track-scoped shader fetch no longer matches the active
+   * session or loaded track (intentionally independent of `this.bgMode_` so
+   * silent and demoted background fetches still cache cleanly).
+   *
+   * @private
+   * @param {number} sessionId Session ID captured at request start.
+   * @param {string} trackId Track ID captured at request start.
+   * @param {!AbortSignal} signal Cancellation signal for the request.
+   * @return {boolean} True when the response should be discarded.
+   */
+  isStaleTrackSession_(sessionId, trackId, signal) {
+    return signal.aborted ||
+        sessionId !== this.activeSessionId_ ||
+        !this.currentTrack_ ||
+        this.currentTrack_.trackId !== trackId;
+  }
+
+  /**
+   * Clears any pending 3-second silent prefetch debounce timer.
+   *
+   * @private
+   */
+  clearShaderPrefetchTimer_() {
+    if (this.shaderPrefetchTimer_ !== null) {
+      clearTimeout(this.shaderPrefetchTimer_);
+      this.shaderPrefetchTimer_ = null;
+    }
+  }
+
+  /**
+   * Aborts all in-flight shader requests (fetch, force, or repair) and clears
+   * cached shader document state when switching tracks or stopping playback.
+   *
+   * @private
+   */
+  resetShaderState_() {
+    this.shaderActivationToken_ += 1;
+    this.clearShaderPrefetchTimer_();
+    if (this.shaderRequest_) {
+      const req = this.shaderRequest_;
+      this.shaderRequest_ = null;
+      req.controller.abort();
+    }
+    this.shaderDoc_ = null;
+    this.compiledShaderVariant_ = -1;
+    this.updateShaderUi_();
+    if (this.currentTrack_) {
+      this.updateLiveStatus_(this.player_.getSnapshot());
+    }
+  }
+
+  /**
+   * Schedules a silent background `POST /api/tracks/:track_id/shader` prefetch
+   * 3 seconds after playback starts so switching to `AI Visual` is instant.
+   *
+   * @private
+   * @param {string} trackId Canonical track ID.
+   * @param {number} sessionId Monotonic session ID.
+   */
+  scheduleShaderPrefetch_(trackId, sessionId) {
+    this.clearShaderPrefetchTimer_();
+    if (this.shaderPrefetchDisabled_ ||
+        this.viz_.isWebGL2KnownUnavailable() ||
+        typeof WebGL2RenderingContext === 'undefined') {
+      return;
+    }
+    this.shaderPrefetchTimer_ = setTimeout(() => {
+      this.shaderPrefetchTimer_ = null;
+      if (sessionId !== this.activeSessionId_ ||
+          !this.currentTrack_ ||
+          this.currentTrack_.trackId !== trackId ||
+          this.bgMode_ === 'custom' ||
+          this.shaderDoc_ ||
+          this.shaderRequest_ ||
+          this.reanalyzeController_) {
+        return;
+      }
+      this.fetchShaderDoc_({force: false, prefetch: true});
+    }, SHADER_PREFETCH_DELAY_MS);
+  }
+
+  /**
+   * Fetches or generates the 3-preset `ShaderDocument` for the current track,
+   * always resolving to a structured result object (never rejecting unhandled)
+   * so silent prefetches and promoted interactive clicks share one request.
+   *
+   * @private
+   * @param {{force: boolean, prefetch: boolean}} options Request flags.
+   * @return {!Promise<{
+   *   ok: boolean,
+   *   doc: (?Object|undefined),
+   *   aborted: (boolean|undefined),
+   *   code: (string|undefined),
+   *   message: (string|undefined)
+   * }>} Structured fetch outcome.
+   */
+  fetchShaderDoc_({force, prefetch}) {
+    this.clearShaderPrefetchTimer_();
+    const track = this.currentTrack_;
+    if (!track) {
+      return Promise.resolve({ok: false, aborted: true});
+    }
+
+    const targetSessionId = this.activeSessionId_;
+    const targetTrackId = track.trackId;
+    const controller = new AbortController();
+    const {signal} = controller;
+    const kind = force ? 'force' : 'fetch';
+    const endpoint = `/api/tracks/${encodeURIComponent(targetTrackId)}/shader`;
+
+    const promise = (async () => {
+      try {
+        const resp = await fetch(endpoint, {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({force, prefetch}),
+          signal,
+        });
+        if (this.isStaleTrackSession_(
+            targetSessionId, targetTrackId, signal)) {
+          return {ok: false, aborted: true};
+        }
+        if (!resp.ok) {
+          const errPayload = await readApiErrorPayload(resp);
+          if (prefetch && PREFETCH_DISABLE_CODES.has(errPayload.code)) {
+            this.shaderPrefetchDisabled_ = true;
+          }
+          return {
+            ok: false,
+            aborted: false,
+            code: errPayload.code,
+            message: errPayload.message,
+          };
+        }
+        const doc = await resp.json();
+        if (this.isStaleTrackSession_(
+            targetSessionId, targetTrackId, signal)) {
+          return {ok: false, aborted: true};
+        }
+        if (!doc || !Array.isArray(doc.variants) || doc.variants.length === 0) {
+          return {
+            ok: false,
+            aborted: false,
+            code: 'GEMINI_INVALID_OUTPUT',
+            message: 'Server returned an empty custom shader set.',
+          };
+        }
+
+        // Replace cached set and invalidate compiled index immediately so a
+        // demoted New Set never leaves the old shader pinned on return.
+        this.shaderDoc_ = doc;
+        this.compiledShaderVariant_ = -1;
+        const nextVariant = force ?
+            0 :
+            Math.max(0, Math.min(this.shaderVariant_, doc.variants.length - 1));
+        if (nextVariant !== this.shaderVariant_) {
+          this.shaderVariant_ = nextVariant;
+          this.persistCurrentTrackSettings_();
+        }
+        return {ok: true, doc};
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          return {ok: false, aborted: true};
+        }
+        return {
+          ok: false,
+          aborted: false,
+          code: '',
+          message: (err && err.message) ||
+              'Could not create custom AI visuals for this track.',
+        };
+      } finally {
+        if (this.shaderRequest_ &&
+            this.shaderRequest_.controller === controller) {
+          this.shaderRequest_ = null;
+        }
+        this.updateShaderUi_();
+        if (this.currentTrack_) {
+          this.updateLiveStatus_(this.player_.getSnapshot());
+        }
+      }
+    })();
+
+    this.shaderRequest_ = {kind, prefetch, controller, promise};
+    this.updateShaderUi_();
+    if (this.currentTrack_) {
+      this.updateLiveStatus_(this.player_.getSnapshot());
+    }
+    return promise;
+  }
+
+  /**
+   * Handles a WebGL2 context-loss circuit breaker event during custom AI
+   * shader rendering by resetting the compiled index (preserving `shaderDoc_`
+   * for instant local recompile after restore) and falling back to Fog.
+   *
+   * @private
+   */
+  handleCustomShaderContextLoss_() {
+    this.shaderActivationToken_ += 1;
+    if (this.shaderRequest_ && this.shaderRequest_.kind === 'repair') {
+      const req = this.shaderRequest_;
+      this.shaderRequest_ = null;
+      req.controller.abort();
+    }
+    this.compiledShaderVariant_ = -1;
+    if (this.bgMode_ === 'custom') {
+      this.setBackgroundMode_('fog');
+    } else {
+      this.updateShaderUi_();
+    }
+    this.showError_(
+        'Your browser reset WebGL graphics while rendering the AI visual; ' +
+        'switched back to Fog.');
+  }
+
+  /**
+   * Handles clicking the "New Set" button to force-generate 3 fresh custom
+   * shaders for the currently playing track.
+   *
+   * @private
+   */
+  handleRegenShaderClick_() {
+    if (!this.currentTrack_) {
+      return;
+    }
+    if (this.shaderRequest_ && this.shaderRequest_.kind !== 'fetch') {
+      return;
+    }
+    if (this.bgMode_ !== 'custom') {
+      this.setBackgroundMode_('custom');
+      return;
+    }
+    this.ensureCustomShaderForCurrentTrack_({force: true});
+  }
+
+  /**
+   * Switches between cached preset options (`1`, `2`, `3`) instantaneously and
+   * persists the user's pick per song in browser `localStorage`.
+   *
+   * @private
+   * @param {number} idx Zero-based preset index (`0..2`).
+   */
+  setShaderVariant_(idx) {
+    if (!Number.isInteger(idx) || idx < 0 || idx > 2) {
+      return;
+    }
+    if (this.shaderRequest_ || this.bgMode_ !== 'custom' || !this.shaderDoc_) {
+      return;
+    }
+    const variants = this.shaderDoc_.variants || [];
+    if (idx >= variants.length) {
+      return;
+    }
+    const token = ++this.shaderActivationToken_;
+    if (this.compiledShaderVariant_ === idx && this.viz_.hasCustomShader()) {
+      this.shaderVariant_ = idx;
+      this.persistCurrentTrackSettings_();
+      this.updateShaderUi_();
+      return;
+    }
+    this.shaderVariant_ = idx;
+    this.persistCurrentTrackSettings_();
+    this.updateShaderUi_();
+    this.activateShaderVariant_(idx, token, true);
+  }
+
+  /**
+   * Ensures the current track has a loaded & compiled custom AI shader set,
+   * joining any in-flight silent prefetch seamlessly or rolling a New Set when
+   * `force` is true.
+   *
+   * @private
+   * @param {{force: boolean}=} optOptions Generation options.
+   */
+  async ensureCustomShaderForCurrentTrack_(optOptions) {
+    const force = Boolean(optOptions && optOptions.force);
+    this.clearShaderPrefetchTimer_();
+    const track = this.currentTrack_;
+    if (!track) {
+      return;
+    }
+    if (!force && this.shaderRequest_ &&
+        this.shaderRequest_.kind === 'repair') {
+      return;
+    }
+    // Check live WebGL2 support before spending a Gemini call on the server.
+    if (!this.viz_.hasWebGL2()) {
+      this.shaderPrefetchDisabled_ = true;
+      this.setBackgroundMode_('fog');
+      this.showError_(
+          'Custom AI visuals require WebGL2, which is unavailable in this ' +
+          'browser (common over Remote Desktop or with graphics ' +
+          'acceleration turned off); using Fog instead.');
+      return;
+    }
+
+    const token = ++this.shaderActivationToken_;
+
+    // Already cached in memory for this track -> compile active preset now.
+    if (!force && this.shaderDoc_ &&
+        this.shaderDoc_.track_id === track.trackId) {
+      await this.activateShaderVariant_(
+          this.getEffectiveShaderVariant_(), token, false);
+      return;
+    }
+
+    // Join an in-flight batch fetch (such as silent background prefetch).
+    if (!force && this.shaderRequest_ &&
+        (this.shaderRequest_.kind === 'fetch' ||
+            this.shaderRequest_.kind === 'force')) {
+      const req = this.shaderRequest_;
+      this.updateShaderUi_();
+      this.updateLiveStatus_(this.player_.getSnapshot());
+      const res = await req.promise;
+      if (token !== this.shaderActivationToken_ || this.bgMode_ !== 'custom') {
+        return;
+      }
+      if (res.ok) {
+        await this.activateShaderVariant_(
+            this.getEffectiveShaderVariant_(), token, false);
+        return;
+      }
+      // If a silent prefetch failed fast because Gemini was busy, fall through
+      // to a normal interactive request instead of surfacing SHADER_BUSY.
+      if (!(req.prefetch && res.code === 'SHADER_BUSY')) {
+        if (!res.aborted) {
+          this.showError_(
+              res.message ||
+              'Could not create custom AI visuals for this track.');
+          if (!this.viz_.hasCustomShader()) {
+            this.setBackgroundMode_('fog');
+          }
+        }
+        return;
+      }
+    }
+
+    if (force) {
+      if (this.shaderRequest_) {
+        if (this.shaderRequest_.kind === 'fetch') {
+          const prior = this.shaderRequest_;
+          this.shaderRequest_ = null;
+          prior.controller.abort();
+        } else {
+          return;
+        }
+      }
+      const res = await this.fetchShaderDoc_({force: true, prefetch: false});
+      if (token !== this.shaderActivationToken_ || this.bgMode_ !== 'custom') {
+        return;
+      }
+      if (!res.ok) {
+        if (!res.aborted) {
+          this.showError_(
+              res.message ||
+              'Could not create a new AI visual set for this track.');
+          if (!this.viz_.hasCustomShader()) {
+            this.setBackgroundMode_('fog');
+          }
+        }
+        return;
+      }
+      await this.activateShaderVariant_(0, token, false);
+      return;
+    }
+
+    const res = await this.fetchShaderDoc_({force: false, prefetch: false});
+    if (token !== this.shaderActivationToken_ || this.bgMode_ !== 'custom') {
+      return;
+    }
+    if (!res.ok) {
+      if (!res.aborted) {
+        this.showError_(
+            res.message ||
+            'Could not create custom AI visuals for this track.');
+        if (!this.viz_.hasCustomShader()) {
+          this.setBackgroundMode_('fog');
+        }
+      }
+      return;
+    }
+    await this.activateShaderVariant_(
+        this.getEffectiveShaderVariant_(), token, false);
+  }
+
+  /**
+   * Compiles preset `idx` from `this.shaderDoc_` into WebGL2, attempting at
+   * most one server-side repair on `compile_error`, rolling back on a failed
+   * user preset switch, or trying sibling presets on initial/New Set load.
+   *
+   * @private
+   * @param {number} idx Target variant index inside `this.shaderDoc_.variants`.
+   * @param {number} token Monotonic activation token.
+   * @param {boolean} isUserSwitch True when triggered by clicking pill `1/2/3`.
+   * @param {!Set<number>=} optTried Indices already attempted in this chain.
+   */
+  async activateShaderVariant_(
+      idx, token, isUserSwitch, optTried = new Set()) {
+    const track = this.currentTrack_;
+    const doc = this.shaderDoc_;
+    if (!track || !doc || !Array.isArray(doc.variants) ||
+        idx < 0 || idx >= doc.variants.length) {
+      return;
+    }
+    if (token !== this.shaderActivationToken_ || this.bgMode_ !== 'custom') {
+      return;
+    }
+    optTried.add(idx);
+
+    if (this.compiledShaderVariant_ === idx && this.viz_.hasCustomShader()) {
+      this.shaderVariant_ = idx;
+      this.updateShaderUi_();
+      return;
+    }
+
+    let res = this.viz_.setCustomShader(doc.variants[idx].glsl_body);
+    if (res.ok) {
+      this.compiledShaderVariant_ = idx;
+      this.shaderVariant_ = idx;
+      this.persistCurrentTrackSettings_();
+      this.updateShaderUi_();
+      return;
+    }
+    if (res.reason === 'context_lost' || res.reason === 'webgl_unavailable') {
+      if (!this.viz_.hasCustomShader()) {
+        this.setBackgroundMode_('fog');
+      }
+      return;
+    }
+
+    let finalError = res.error || 'Shader compilation failed.';
+    if (res.reason === 'compile_error') {
+      // Automatic 1-shot WebGL compiler repair for this specific variant.
+      const targetSessionId = this.activeSessionId_;
+      const targetTrackId = track.trackId;
+      const controller = new AbortController();
+      const {signal} = controller;
+      const endpoint =
+          `/api/tracks/${encodeURIComponent(targetTrackId)}/shader`;
+      const repairError = String(finalError).slice(0, 1024);
+
+      const repairPromise = (async () => {
+        try {
+          const resp = await fetch(endpoint, {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({
+              repair_index: idx,
+              repair_error: repairError,
+            }),
+            signal,
+          });
+          if (this.isStaleTrackSession_(
+              targetSessionId, targetTrackId, signal)) {
+            return {ok: false, aborted: true};
+          }
+          if (!resp.ok) {
+            const errPayload = await readApiErrorPayload(resp);
+            return {ok: false, aborted: false, message: errPayload.message};
+          }
+          const updatedDoc = await resp.json();
+          if (this.isStaleTrackSession_(
+              targetSessionId, targetTrackId, signal)) {
+            return {ok: false, aborted: true};
+          }
+          this.shaderDoc_ = updatedDoc;
+          return {ok: true, doc: updatedDoc};
+        } catch (err) {
+          if (err && err.name === 'AbortError') {
+            return {ok: false, aborted: true};
+          }
+          return {
+            ok: false,
+            aborted: false,
+            message: (err && err.message) || 'Shader repair failed.',
+          };
+        } finally {
+          if (this.shaderRequest_ &&
+              this.shaderRequest_.controller === controller) {
+            this.shaderRequest_ = null;
+          }
+          this.updateShaderUi_();
+          if (this.currentTrack_) {
+            this.updateLiveStatus_(this.player_.getSnapshot());
+          }
+        }
+      })();
+
+      this.shaderRequest_ = {
+        kind: 'repair',
+        prefetch: false,
+        controller,
+        promise: repairPromise,
+      };
+      this.updateShaderUi_();
+      this.updateLiveStatus_(this.player_.getSnapshot());
+
+      const repairRes = await repairPromise;
+      if (token !== this.shaderActivationToken_ || this.bgMode_ !== 'custom') {
+        return;
+      }
+      if (repairRes.ok && repairRes.doc && repairRes.doc.variants &&
+          repairRes.doc.variants[idx]) {
+        res = this.viz_.setCustomShader(repairRes.doc.variants[idx].glsl_body);
+        if (res.ok) {
+          this.compiledShaderVariant_ = idx;
+          this.shaderVariant_ = idx;
+          this.persistCurrentTrackSettings_();
+          this.updateShaderUi_();
+          return;
+        }
+        if (res.reason === 'context_lost' ||
+            res.reason === 'webgl_unavailable') {
+          if (!this.viz_.hasCustomShader()) {
+            this.setBackgroundMode_('fog');
+          }
+          return;
+        }
+        finalError = res.error ||
+            'Could not compile the repaired custom AI visual.';
+      } else if (!repairRes.aborted) {
+        finalError = repairRes.message || finalError;
+      } else {
+        return;
+      }
+    }
+
+    // Recovery when variant `idx` could not compile even after 1-shot repair.
+    if (isUserSwitch && this.viz_.hasCustomShader() &&
+        this.compiledShaderVariant_ >= 0) {
+      this.shaderVariant_ = this.compiledShaderVariant_;
+      this.persistCurrentTrackSettings_();
+      this.updateShaderUi_();
+      this.showError_(
+          `Preset ${idx + 1} failed to compile (${finalError}); ` +
+          `keeping preset ${this.compiledShaderVariant_ + 1}.`);
+      return;
+    }
+
+    if (!isUserSwitch && this.compiledShaderVariant_ < 0 &&
+        this.shaderDoc_ && Array.isArray(this.shaderDoc_.variants)) {
+      const len = this.shaderDoc_.variants.length;
+      for (let step = 1; step < len; step++) {
+        const nextIdx = (idx + step) % len;
+        if (!optTried.has(nextIdx)) {
+          await this.activateShaderVariant_(nextIdx, token, false, optTried);
+          return;
+        }
+      }
+      // Every preset in this set failed to compile; clear any stale old-set
+      // shader before returning to Fog so screen and UI never disagree.
+      this.viz_.clearCustomShader();
+      this.showError_(finalError);
+      this.setBackgroundMode_('fog');
+      return;
+    }
+
+    this.showError_(finalError);
+    if (!this.viz_.hasCustomShader()) {
+      const variants = (this.shaderDoc_ && this.shaderDoc_.variants) || [];
+      if (variants.length <= 1) {
+        this.setBackgroundMode_('fog');
+      }
+    }
+  }
+
+  /**
+   * Updates the collapsible AI Visual controls (`1 / 2 / 3` preset pills,
+   * active theme caption, and "New Set" button) inside the Background group.
+   *
+   * @private
+   */
+  updateShaderUi_() {
+    const box = this.dom_.customVisualControls;
+    const row = this.dom_.shaderVariantRow;
+    const btn = this.dom_.regenShaderBtn;
+    const label = this.dom_.regenShaderBtnLabel;
+    const hint = this.dom_.trackShaderHint;
+    if (!box || !btn || !label || !hint) {
+      return;
+    }
+
+    const track = this.currentTrack_;
+    const showControls = Boolean(track && this.bgMode_ === 'custom');
+    box.classList.toggle('hidden', !showControls);
+
+    const variants = (this.shaderDoc_ &&
+        Array.isArray(this.shaderDoc_.variants)) ?
+        this.shaderDoc_.variants :
+        [];
+    const effectiveIdx = this.getEffectiveShaderVariant_();
+    const isBusy = Boolean(this.shaderRequest_ && this.bgMode_ === 'custom');
+
+    if (row) {
+      row.classList.toggle('hidden', variants.length <= 1);
+      for (const pill of row.querySelectorAll('[data-shader-variant]')) {
+        const idx = Number.parseInt(pill.dataset.shaderVariant, 10);
+        const present = idx < variants.length;
+        pill.classList.toggle('hidden', !present);
+        pill.disabled = !track || isBusy || !present;
+        const isAct = present && idx === effectiveIdx;
+        pill.classList.toggle('active', isAct);
+        pill.setAttribute('aria-checked', String(isAct));
+      }
+    }
+
+    btn.disabled = !track || isBusy;
+    btn.classList.toggle('busy', isBusy);
+
+    if (isBusy) {
+      const statusText = this.getActiveShaderStatusText_();
+      label.textContent = statusText || 'Creating visuals...';
+      if (this.shaderRequest_.kind === 'repair') {
+        hint.textContent = 'Fixing a WebGL shader compile error with Gemini...';
+      } else if (this.shaderRequest_.kind === 'force') {
+        hint.textContent = 'Creating 3 new custom AI visuals...';
+      } else {
+        hint.textContent = 'Creating 3 custom AI visuals...';
+      }
+      return;
+    }
+
+    label.textContent = 'New Set';
+    const activeVariant = variants[effectiveIdx];
+    if (activeVariant && activeVariant.theme_title) {
+      hint.textContent = `Theme: ${activeVariant.theme_title}`;
+    } else {
+      hint.textContent =
+          'Generates 3 custom WebGL2 visuals tailored to this song.';
+    }
   }
 
   /**
@@ -1779,6 +2570,7 @@ class RemixatronApp {
     }
     this.dom_.remixStyleHint.textContent =
         STYLE_HINTS[this.remixStyle_] || STYLE_HINTS.loose;
+    this.updateShaderUi_();
     this.updateReanalyzeUi_();
   }
 

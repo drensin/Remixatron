@@ -25,14 +25,24 @@ use crate::audio::{
 };
 use crate::beat_tracker::bars::{build_downbeat_bar_table, unify_tempo_octave_flips};
 use crate::beat_tracker::BeatTrackerBackend;
-use crate::cache::{canonicalize_url, AnalysisDocument, CacheStore, ANALYSIS_SCHEMA_VERSION};
+use crate::cache::{
+    canonicalize_url, AnalysisDocument, CacheStore, ShaderDocument, ShaderVariant,
+    ANALYSIS_SCHEMA_VERSION, SHADER_SCHEMA_VERSION,
+};
 use crate::downloader::{
     download_audio_only, download_audio_url, find_binary, transcode_browser_m4a, YtdlpCookies,
 };
+use crate::gemini::shader::sanitize_repair_error;
 use crate::gemini::GeminiBackend;
 
 /// Maximum number of queued + running jobs allowed concurrently.
 const MAX_ACTIVE_JOBS: usize = 8;
+
+/// Maximum number of concurrent/queued shader generation requests.
+const MAX_ACTIVE_SHADER_REQUESTS: usize = 6;
+
+/// Per-track cooldown between forced (`force: true`) shader regenerations.
+const SHADER_FORCE_COOLDOWN: Duration = Duration::from_secs(5);
 
 /// Retention duration for finished job records before memory eviction.
 const TERMINAL_JOB_TTL: Duration = Duration::from_secs(15 * 60);
@@ -108,9 +118,32 @@ pub struct JobManager {
     root_cancel: CancellationToken,
     analysis_sem: Arc<Semaphore>,
     upload_sem: Arc<Semaphore>,
+    shader_sem: Arc<Semaphore>,
+    shader_in_flight: Arc<AtomicUsize>,
+    shader_cooldowns: Arc<Mutex<HashMap<String, Instant>>>,
     jobs: Arc<Mutex<HashMap<String, JobRecord>>>,
     active_tasks: Arc<AtomicUsize>,
     shutdown_notify: Arc<Notify>,
+}
+
+/// RAII guard cancelling a child `CancellationToken` when an HTTP request
+/// handler future is dropped (for example on browser `AbortController.abort()`
+/// or client disconnect).
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+/// RAII guard decrementing `shader_in_flight` when a shader request completes.
+struct ShaderSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for ShaderSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// RAII tracker decrementing `active_tasks` when a spawned job task exits so
@@ -145,6 +178,9 @@ impl JobManager {
             root_cancel,
             analysis_sem: Arc::new(Semaphore::new(1)),
             upload_sem: Arc::new(Semaphore::new(2)),
+            shader_sem: Arc::new(Semaphore::new(1)),
+            shader_in_flight: Arc::new(AtomicUsize::new(0)),
+            shader_cooldowns: Arc::new(Mutex::new(HashMap::new())),
             jobs: Arc::new(Mutex::new(HashMap::new())),
             active_tasks: Arc::new(AtomicUsize::new(0)),
             shutdown_notify: Arc::new(Notify::new()),
@@ -456,6 +492,341 @@ impl JobManager {
         });
 
         Ok(TrackSubmitResult::Queued { job_id })
+    }
+
+    /// Directly loads or generates (or repairs) a per-song set of custom WebGL2
+    /// fragment shader presets for `track_id`, returning `ShaderDocument` inline.
+    ///
+    /// Fast cache hits return immediately without acquiring `shader_sem`.
+    /// Background prefetches (`prefetch: true`) fail fast with `429 SHADER_BUSY`
+    /// whenever song analysis or another shader request is active so silent
+    /// pre-generation never starves interactive requests. Generation/repair runs
+    /// inside a spawned cooperative worker tied to `track_task()` and
+    /// `CancelOnDrop` so client disconnect cleanly reaps any `agy` subprocess.
+    pub async fn generate_or_load_shader(
+        self: &Arc<Self>,
+        track_id: String,
+        force: bool,
+        prefetch: bool,
+        repair_index: Option<usize>,
+        repair_error: Option<String>,
+    ) -> Result<ShaderDocument, (axum::http::StatusCode, ApiErrorBody)> {
+        if force && (repair_error.is_some() || repair_index.is_some() || prefetch) {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                ApiErrorBody {
+                    code: "INVALID_SHADER_REQUEST".to_string(),
+                    message: "Cannot combine `force: true` with `prefetch`, `repair_index`, or `repair_error`."
+                        .to_string(),
+                },
+            ));
+        }
+        if prefetch && (repair_error.is_some() || repair_index.is_some()) {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                ApiErrorBody {
+                    code: "INVALID_SHADER_REQUEST".to_string(),
+                    message: "Cannot combine `prefetch: true` with repair parameters.".to_string(),
+                },
+            ));
+        }
+        if repair_index.is_some() && repair_error.is_none() {
+            return Err((
+                axum::http::StatusCode::BAD_REQUEST,
+                ApiErrorBody {
+                    code: "INVALID_SHADER_REQUEST".to_string(),
+                    message: "`repair_index` requires a non-empty `repair_error`.".to_string(),
+                },
+            ));
+        }
+
+        let sanitized_repair = match repair_error {
+            Some(raw) => match sanitize_repair_error(&raw) {
+                Ok(clean) => Some(clean),
+                Err(err) => {
+                    let full = err.to_string();
+                    let (code, msg) = split_error_code(&full);
+                    return Err((
+                        axum::http::StatusCode::BAD_REQUEST,
+                        ApiErrorBody {
+                            code: code.to_string(),
+                            message: msg,
+                        },
+                    ));
+                }
+            },
+            None => None,
+        };
+
+        let analysis = self.cache.load_analysis(&track_id).map_err(|_| {
+            (
+                axum::http::StatusCode::NOT_FOUND,
+                ApiErrorBody {
+                    code: "TRACK_NOT_FOUND".to_string(),
+                    message: "Cached track analysis was not found.".to_string(),
+                },
+            )
+        })?;
+
+        // Fast cache hit path (no semaphore wait).
+        if !force && sanitized_repair.is_none() {
+            if let Ok(Some(doc)) = self.cache.load_shader(&track_id) {
+                return Ok(doc);
+            }
+        }
+
+        if matches!(self.gemini, GeminiBackend::None) {
+            return Err(gemini_not_configured_err());
+        }
+
+        // Fail fast for background prefetch when song analysis or another
+        // shader generation is already in flight so interactive work stays
+        // unblocked and quota stays focused on foreground requests.
+        if prefetch
+            && (self.shader_sem.available_permits() == 0
+                || self.analysis_sem.available_permits() == 0
+                || self.shader_in_flight.load(Ordering::SeqCst) > 0)
+        {
+            return Err((
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                ApiErrorBody {
+                    code: "SHADER_BUSY".to_string(),
+                    message: "Skipping background visual pre-generation while Gemini is busy."
+                        .to_string(),
+                },
+            ));
+        }
+
+        let target_repair_idx = repair_index.unwrap_or(0);
+
+        // Pre-validate repair preconditions before acquiring a queue slot.
+        if sanitized_repair.is_some() {
+            match self.cache.load_shader(&track_id) {
+                Ok(Some(existing)) => {
+                    let Some(target) = existing.variants.get(target_repair_idx) else {
+                        return Err((
+                            axum::http::StatusCode::BAD_REQUEST,
+                            ApiErrorBody {
+                                code: "INVALID_SHADER_REQUEST".to_string(),
+                                message: "Requested `repair_index` is out of range for this track's cached presets."
+                                    .to_string(),
+                            },
+                        ));
+                    };
+                    if target.repair_attempts >= 1 {
+                        return Err((
+                            axum::http::StatusCode::CONFLICT,
+                            ApiErrorBody {
+                                code: "SHADER_REPAIR_LIMIT".to_string(),
+                                message: "Automatic shader repair was already attempted for this preset. Try another preset or roll a new set."
+                                    .to_string(),
+                            },
+                        ));
+                    }
+                }
+                _ => {
+                    return Err((
+                        axum::http::StatusCode::NOT_FOUND,
+                        ApiErrorBody {
+                            code: "SHADER_NOT_FOUND".to_string(),
+                            message: "No cached shader exists for this track to repair."
+                                .to_string(),
+                        },
+                    ));
+                }
+            }
+        }
+
+        // Enforce bounded concurrency queue cap on parked shader requests.
+        let prev = self.shader_in_flight.fetch_add(1, Ordering::AcqRel);
+        if prev >= MAX_ACTIVE_SHADER_REQUESTS {
+            self.shader_in_flight.fetch_sub(1, Ordering::AcqRel);
+            return Err((
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                ApiErrorBody {
+                    code: "SHADER_QUEUE_FULL".to_string(),
+                    message:
+                        "Too many visual generation requests in progress. Please retry in a moment."
+                            .to_string(),
+                },
+            ));
+        }
+        let slot_guard = ShaderSlotGuard(Arc::clone(&self.shader_in_flight));
+
+        let req_cancel = self.root_cancel.child_token();
+        let _cancel_on_drop = CancelOnDrop(req_cancel.clone());
+        let task_guard = self.track_task();
+        let mgr = Arc::clone(self);
+
+        let handle = tokio::spawn(async move {
+            let _slot = slot_guard;
+            let _task = task_guard;
+
+            let Ok(_permit) = acquire_permit_or_cancel(&mgr.shader_sem, &req_cancel).await else {
+                return Err(shader_error_response(&anyhow!(
+                    "JOB_CANCELLED: Shader generation was cancelled."
+                )));
+            };
+
+            // Re-check cache / prefetch / repair / cooldown strictly under `shader_sem`.
+            let existing = mgr.cache.load_shader(&track_id).ok().flatten();
+            if !force && sanitized_repair.is_none() {
+                if let Some(doc) = existing {
+                    return Ok(doc);
+                }
+            }
+
+            if prefetch && mgr.analysis_sem.available_permits() == 0 {
+                return Err((
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    ApiErrorBody {
+                        code: "SHADER_BUSY".to_string(),
+                        message: "Skipping background visual pre-generation while Gemini is busy."
+                            .to_string(),
+                    },
+                ));
+            }
+
+            if let Some(ref repair_msg) = sanitized_repair {
+                let Some(mut prev_doc) = existing else {
+                    return Err((
+                        axum::http::StatusCode::NOT_FOUND,
+                        ApiErrorBody {
+                            code: "SHADER_NOT_FOUND".to_string(),
+                            message: "No cached shader exists for this track to repair."
+                                .to_string(),
+                        },
+                    ));
+                };
+                let (orig_theme, failed_glsl, prev_attempts) = {
+                    let Some(target) = prev_doc.variants.get(target_repair_idx) else {
+                        return Err((
+                            axum::http::StatusCode::BAD_REQUEST,
+                            ApiErrorBody {
+                                code: "INVALID_SHADER_REQUEST".to_string(),
+                                message: "Requested `repair_index` is out of range for this track's cached presets."
+                                    .to_string(),
+                            },
+                        ));
+                    };
+                    if target.repair_attempts >= 1 {
+                        return Err((
+                            axum::http::StatusCode::CONFLICT,
+                            ApiErrorBody {
+                                code: "SHADER_REPAIR_LIMIT".to_string(),
+                                message: "Automatic shader repair was already attempted for this preset. Try another preset or roll a new set."
+                                    .to_string(),
+                            },
+                        ));
+                    }
+                    (
+                        target.theme_title.clone(),
+                        target.glsl_body.clone(),
+                        target.repair_attempts,
+                    )
+                };
+                let tmp_root = mgr.cache.tmp_dir();
+                let gen_res = mgr
+                    .gemini
+                    .repair_shader_variant(
+                        &orig_theme,
+                        &failed_glsl,
+                        repair_msg.as_str(),
+                        &tmp_root,
+                        &req_cancel,
+                    )
+                    .await
+                    .map_err(|e| shader_error_response(&e))?;
+
+                if let Some(slot) = prev_doc.variants.get_mut(target_repair_idx) {
+                    slot.glsl_body = gen_res.glsl_body;
+                    slot.repair_attempts = prev_attempts.saturating_add(1);
+                }
+                mgr.cache
+                    .save_shader(&prev_doc)
+                    .await
+                    .map_err(|e| shader_error_response(&e))?;
+                return Ok(prev_doc);
+            }
+
+            if force {
+                let now = Instant::now();
+                let mut cds = mgr.shader_cooldowns.lock().await;
+                cds.retain(|_, ts| now.saturating_duration_since(*ts) < SHADER_FORCE_COOLDOWN);
+                if cds.contains_key(&track_id) {
+                    return Err((
+                        axum::http::StatusCode::TOO_MANY_REQUESTS,
+                        ApiErrorBody {
+                            code: "SHADER_COOLDOWN".to_string(),
+                            message:
+                                "Please wait a few seconds before rolling a new set for this track."
+                                    .to_string(),
+                        },
+                    ));
+                }
+            }
+
+            let previous_themes: Vec<String> = if force {
+                existing
+                    .as_ref()
+                    .map(|d| d.variants.iter().map(|v| v.theme_title.clone()).collect())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let tmp_root = mgr.cache.tmp_dir();
+            let gen_res = mgr
+                .gemini
+                .generate_shader_set(
+                    &analysis,
+                    &previous_themes,
+                    !prefetch,
+                    &tmp_root,
+                    &req_cancel,
+                )
+                .await
+                .map_err(|e| shader_error_response(&e))?;
+
+            let doc = ShaderDocument {
+                schema_version: SHADER_SCHEMA_VERSION,
+                track_id: track_id.clone(),
+                variants: gen_res
+                    .variants
+                    .into_iter()
+                    .map(|v| ShaderVariant {
+                        theme_title: v.theme_title,
+                        glsl_body: v.glsl_body,
+                        repair_attempts: 0,
+                    })
+                    .collect(),
+                backend: gen_res.backend_name,
+                model_used: gen_res.model_used,
+            };
+            mgr.cache
+                .save_shader(&doc)
+                .await
+                .map_err(|e| shader_error_response(&e))?;
+
+            if force {
+                let now = Instant::now();
+                let mut cds = mgr.shader_cooldowns.lock().await;
+                cds.retain(|_, ts| now.saturating_duration_since(*ts) < SHADER_FORCE_COOLDOWN);
+                cds.insert(track_id, now);
+            }
+
+            Ok(doc)
+        });
+
+        match handle.await {
+            Ok(res) => res,
+            Err(join_err) => Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                ApiErrorBody {
+                    code: "INTERNAL_ERROR".to_string(),
+                    message: format!("Shader generation task panicked: {join_err}"),
+                },
+            )),
+        }
     }
 
     /// Background worker for `POST /api/tracks/:track_id/reanalyze`.
@@ -1348,6 +1719,32 @@ fn gemini_not_configured_err() -> (axum::http::StatusCode, ApiErrorBody) {
             code: "GEMINI_NOT_CONFIGURED".to_string(),
             message: "Neither `agy` CLI nor GEMINI_API_KEY is configured; only cached tracks can be played."
                 .to_string(),
+        },
+    )
+}
+
+/// Maps an `anyhow::Error` from shader generation/caching into an explicit
+/// HTTP status code and `ApiErrorBody`.
+fn shader_error_response(err: &anyhow::Error) -> (axum::http::StatusCode, ApiErrorBody) {
+    let full = err.to_string();
+    let (code, message) = split_error_code(&full);
+    let status = match code {
+        "TRACK_NOT_FOUND" | "SHADER_NOT_FOUND" => axum::http::StatusCode::NOT_FOUND,
+        "QUOTA_EXHAUSTED" => axum::http::StatusCode::TOO_MANY_REQUESTS,
+        "AGY_AUTH_REQUIRED" | "MODEL_UNAVAILABLE" | "GEMINI_NOT_CONFIGURED" | "JOB_CANCELLED" => {
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        }
+        "SUBPROCESS_TIMEOUT" => axum::http::StatusCode::GATEWAY_TIMEOUT,
+        "GEMINI_INVALID_OUTPUT" | "AGY_FAILED" | "GEMINI_API_ERROR" => {
+            axum::http::StatusCode::BAD_GATEWAY
+        }
+        _ => axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (
+        status,
+        ApiErrorBody {
+            code: code.to_string(),
+            message,
         },
     )
 }

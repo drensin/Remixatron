@@ -31,6 +31,13 @@ use crate::gemini::ResolvedSection;
 /// re-analyze with the stronger model on next load.
 pub const ANALYSIS_SCHEMA_VERSION: u32 = 3;
 
+/// Current on-disk `shader.json` schema version for custom per-song WebGL2
+/// fragment shaders (`AI Visual` background mode).
+///
+/// Bumped to `2` when `shader.json` upgraded from a single shader to a set of
+/// up to 3 contrasting visual presets per song.
+pub const SHADER_SCHEMA_VERSION: u32 = 2;
+
 /// Maximum number of Favorites stored in `favorites.json`.
 const MAX_FAVORITES: usize = 2_000;
 
@@ -86,6 +93,36 @@ pub struct AnalysisDocument {
     pub bars: Vec<BarEntry>,
     /// Gemini sections with resolved `start` and `end` timestamps in seconds.
     pub sections: Vec<ResolvedSection>,
+}
+
+/// Single custom WebGL2 fragment shader preset stored inside `ShaderDocument`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderVariant {
+    /// Short human-readable visual motif caption (e.g. "Molten Plasma Arcs").
+    pub theme_title: String,
+    /// Validated GLSL ES 3.00 `vec3 renderScene(vec2 uv) { ... }` shader body.
+    pub glsl_body: String,
+    /// Number of automatic WebGL compiler repair attempts already used for
+    /// this preset (reset to 0 on fresh/forced generation; capped at 1).
+    #[serde(default)]
+    pub repair_attempts: u8,
+}
+
+/// Persisted per-song set of custom WebGL2 fragment shader presets stored in
+/// `<data_dir>/cache/<track_id>/shader.json` and served by
+/// `POST /api/tracks/:track_id/shader`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShaderDocument {
+    /// On-disk shader schema version (`SHADER_SCHEMA_VERSION`).
+    pub schema_version: u32,
+    /// Canonical 64-character lowercase hex SHA-256 track ID.
+    pub track_id: String,
+    /// Between 1 and 3 contrasting custom WebGL2 visual presets for this track.
+    pub variants: Vec<ShaderVariant>,
+    /// Gemini backend that produced this shader set (`"agy"`, `"api"`, `"mock"`).
+    pub backend: String,
+    /// Concrete model identifier used to generate this shader set.
+    pub model_used: String,
 }
 
 /// Stored Favorite entry keyed by canonical `track_id`.
@@ -405,6 +442,82 @@ impl CacheStore {
         })
         .await
         .context("Analysis update worker panicked")??;
+        Ok(())
+    }
+
+    /// Loads a valid current-schema `shader.json` for `track_id`, returning
+    /// `Ok(None)` if absent, unreadable, malformed, or from an older schema.
+    pub fn load_shader(&self, track_id: &str) -> Result<Option<ShaderDocument>> {
+        if !is_valid_track_id(track_id) {
+            return Err(anyhow!("Invalid track_id"));
+        }
+        let path = self.track_dir(track_id).join("shader.json");
+        let Ok(bytes) = fs::read(&path) else {
+            return Ok(None);
+        };
+        let Ok(doc) = serde_json::from_slice::<ShaderDocument>(&bytes) else {
+            return Ok(None);
+        };
+        if doc.schema_version != SHADER_SCHEMA_VERSION
+            || doc.track_id != track_id
+            || doc.variants.is_empty()
+            || doc.variants.len() > 3
+            || doc.variants.iter().any(|v| v.glsl_body.trim().is_empty())
+        {
+            return Ok(None);
+        }
+        Ok(Some(doc))
+    }
+
+    /// Atomically saves `shader.json` inside an existing cached track directory
+    /// without calling `create_dir_all`, so concurrent LRU eviction returns a
+    /// clean `TRACK_NOT_FOUND` error instead of creating an orphan directory.
+    pub async fn save_shader(&self, doc: &ShaderDocument) -> Result<()> {
+        if !is_valid_track_id(&doc.track_id) {
+            return Err(anyhow!("Invalid track_id in ShaderDocument"));
+        }
+        let dir = self.track_dir(&doc.track_id);
+        let doc_clone = doc.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            if !dir.join("analysis.json").is_file() {
+                return Err(anyhow!(
+                    "TRACK_NOT_FOUND: Cached track analysis was not found."
+                ));
+            }
+            let dest = dir.join("shader.json");
+            let tmp_path = dir.join(format!(".shader.json.tmp.{}", Uuid::new_v4()));
+            let bytes = serde_json::to_vec_pretty(&doc_clone)?;
+            let write_res = (|| -> Result<()> {
+                let mut file = File::create(&tmp_path)?;
+                file.write_all(&bytes)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io_e| io_e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(anyhow!(
+                        "TRACK_NOT_FOUND: Cached track was evicted before shader save."
+                    ));
+                }
+                return Err(err).context("Failed to write temporary shader.json");
+            }
+            if let Err(err) = fs::rename(&tmp_path, &dest) {
+                let _ = fs::remove_file(&tmp_path);
+                if err.kind() == std::io::ErrorKind::NotFound {
+                    return Err(anyhow!(
+                        "TRACK_NOT_FOUND: Cached track was evicted before shader commit."
+                    ));
+                }
+                return Err(err).context("Failed to commit shader.json");
+            }
+            Ok(())
+        })
+        .await
+        .context("Shader save worker panicked")??;
         Ok(())
     }
 

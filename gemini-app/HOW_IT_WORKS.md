@@ -39,9 +39,10 @@ Every server module lives under `src/`, and every browser file lives under `web/
 | `src/beat_tracker/inference.rs` | Runs `BeatThis_small0.onnx` in overlapping 30-second chunks to produce per-frame beat and downbeat logits. |
 | `src/beat_tracker/post_processor.rs` | Picks discrete peaks from BeatThis logits and aligns every downbeat to its nearest beat timestamp. |
 | `src/beat_tracker/bars.rs` | Unifies mid-song 2x/0.5x tempo octave flips, removes Beat-3 half-bar artifacts with a 4-state Viterbi DP, and formats the bar table for Gemini. |
-| `src/gemini/mod.rs` | Owns the Backing-Bed prompt, both JSON schemas, listening audio preparation, retry handling, and bar-index-to-second resolution. |
-| `src/gemini/agy.rs` | Invokes the local headless `agy` CLI (`gemini-4-neon-medium`) in a temp working directory and parses its structured JSON output. |
-| `src/gemini/rest.rs` | Direct Gemini REST v1beta fallback using `GEMINI_API_KEY` from the environment with inline base64 audio and `thinkingLevel: medium`. |
+| `src/gemini/mod.rs` | Owns the Backing-Bed prompt, both JSON schemas, listening audio preparation, retry handling, bar-index-to-second resolution, and per-song custom shader dispatch. |
+| `src/gemini/shader.rs` | Builds custom WebGL2 GLSL ES 3.00 shader prompts from cached `analysis.json`, defines both shader JSON schemas, and enforces the tokenized static GLSL validator and GPU loop/array safety caps. |
+| `src/gemini/agy.rs` | Generic structured-JSON runner for the local headless `agy` CLI (`gemini-4-neon-medium`), using `--file` for section mapping and `--sandbox` (no workspace directory) for text-only shader generation. |
+| `src/gemini/rest.rs` | Generic structured-JSON runner for the Gemini REST v1beta fallback using `GEMINI_API_KEY` from the environment with `thinkingLevel: medium` (audio inline for section mapping, text-only for shaders). |
 
 ### Browser files (JavaScript, HTML, CSS)
 
@@ -55,7 +56,7 @@ Every server module lives under `src/`, and every browser file lives under `web/
 | `web/js/remix-engine.js` | Pure, DOM-free music engine: acoustic FFT feature extraction, boundary snapping, fade-out detection, Rules A through E jump graph builder, and live playback policy. |
 | `web/js/audio-player.js` | Web Audio playback engine: continuous segment scheduling, 15 ms equal-power crossfades, two-tier foreground/background lookahead, and live beat timeline snapshots. |
 | `web/js/viz.js` | Four-layer canvas coordinator: dirty-only static ring + 720-bar waveform + faint all-jump web, 60 FPS cursor + active arcs + jump flashes + countdown + section pill, click hit-testing, and Lava Lamp physics. |
-| `web/js/mood-shader.js` | WebGL2 three-octave Simplex-noise Fog shader with an automatic Canvas 2D fallback. |
+| `web/js/mood-shader.js` | WebGL2 three-octave Simplex-noise Fog shader (with automatic Canvas 2D fallback) plus the host template, line-adjusted compiler, and context-loss circuit breaker for per-song **AI Visual** shaders. |
 | `web/js/mist.js` | Soft blooming radial cloud bursts spawned on every beat for Mist mode. |
 | `web/js/timer-worker.js` | Dedicated Web Worker firing 50 ms scheduler ticks so background tabs do not throttle audio lookahead. |
 
@@ -288,10 +289,19 @@ A naive browser jukebox schedules one tiny audio snippet per beat, which produce
 
 `web/js/viz.js` splits rendering across four stacked HTML5 `<canvas>` layers so high-DPI phones and laptops stay smooth at 60 FPS without draining battery:
 
-1. **`#bg-shader` (z-index 0, 1x DPR) -** Driven by `MoodShader` (`web/js/mood-shader.js`) at 30 FPS when **Fog** mode is active. Its WebGL2 fragment shader evaluates 3-octave domain-warped Simplex noise (`fbm`) driven by smoothed beat energy, spectral centroid, current section color, and a decaying section-change novelty pulse. If WebGL2 is unavailable or blocklisted, `MoodShader` falls back transparently to a 5-bank radial-gradient Canvas 2D renderer.
+1. **`#bg-shader` (z-index 0, 0.5x DPR) -** Driven by `MoodShader` (`web/js/mood-shader.js`) at 30 FPS when **Fog** or **AI Visual** mode is active. In **Fog** mode, its WebGL2 fragment shader evaluates 3-octave domain-warped Simplex noise (`fbm`) driven by smoothed beat energy, spectral centroid, current section color, and a decaying section-change/jump pulse (falling back transparently to a 5-bank Canvas 2D renderer if WebGL2 is unavailable). In **AI Visual** mode, it compiles and runs the track's bespoke Gemini-authored WebGL2 shader inside the same context, falling back smoothly to Fog while a brand-new shader is being generated.
 2. **`#lava-lamp` (z-index 0, 1x DPR) -** Hosts **Mist** (`web/js/mist.js`, spawning a soft expanding cloud on each beat) and **Lava Lamp** (spawning glowing buoyant blobs every 4 beats with sine-wave horizontal wobble and breathing radii). Both `#bg-shader` and `#lava-lamp` pause whenever mode is `None` or `document.hidden` is true.
 3. **`#jukebox-canvas` (z-index 1, up to 2x DPR, dirty-only) -** Redraws only when a song loads, the window resizes, or playback enters a new section. It caches three expensive passes onto one bitmap: the faint ambient jump web (deduplicated undirected arcs with opacity scaled smoothly as `clamp(32 / edges, 0.06, 0.20)`), the 720-bar inner RMS waveform ring (`computeWaveformEnvelope`), and the 3-pass neon glow outer segment arcs.
 4. **`#sync-overlay` (z-index 2, up to 2x DPR, 60 FPS) -** Draws only the moving elements each frame: bold two-pass candidate jump arcs from the active beat, 900 ms fading white flashes synced to each jump's exact `atCtxTime`, the beat-interpolated glowing white cursor, the center branch countdown ring, and the active Gemini section label pill. It also handles pointer hover and click-to-jump hit testing (`computeRingHitBeat`), accepting taps within `[max(8, radius - 36), radius + 24]` CSS pixels so finger taps on phones feel effortless.
+
+### Per-song custom AI WebGL2 shaders (`AI Visual`)
+
+Shortly after a song begins playing (3-second debounce), the browser quietly sends a background `POST /api/tracks/:track_id/shader` (`{force: false, prefetch: true}`) so 3 contrasting visual presets are ready before the listener even opens Settings. If the listener selects **AI Visual** while prefetch is still running, the UI joins that same in-flight promise seamlessly while showing Fog immediately:
+
+- **Three contrasting presets in one call -** The server reads the song's already-cached `analysis.json` (tempo, duration, sanitized title/artist, and up to 16 musical sections) and asks Gemini for 3 visually distinct ~30-to-50-line GLSL ES 3.00 `vec3 renderScene(vec2 uv)` bodies (organic/atmospheric, geometric/architectural, and kinetic light/particles) stored together in `<data_dir>/cache/<track_id>/shader.json` (schema version `2`). Both local tracks and URL tracks whose ephemeral audio expired work identically.
+- **Sandboxed execution and partial-batch validation -** In `agy` mode, text-only shader generation runs with `--sandbox` and no `--add-dir` workspace directory. `src/gemini/shader.rs::validate_shader_set` validates each variant independently (blocking `#` preprocessor directives, `\` continuations, `while`/`do` loops, texture/sampler/atomic/qualifier tokens, host helper redefinitions, and GPU TDR loop/array excesses). If at least 1 variant survives static validation, the valid subset is saved right away without wasting a retry.
+- **Gentle downbeat breathing, host template, and per-variant repair -** On the browser, `web/js/viz.js` drives `u_beatPulse` with a smoothed, low-amplitude (`0.0..0.42`) sinusoidal breath triggered only on bar downbeats (Beat 1) so high-BPM tracks never strobe. `web/js/mood-shader.js` wraps each `renderScene(uv)` with seven uniforms (`u_resolution`, `u_time`, `u_beatPulse`, `u_energy`, `u_brightness`, `u_sectionColor`, `u_jumpPulse`), five helpers (`rot2d`, `hash21`, `noise2d`, `fbm`, `hsv2rgb`), NaN/Inf sanitization, and a centered dark vignette (`centerDip`). Clicking preset pills `1`, `2`, or `3` swaps compiled programs locally in `< 10 ms`. If a variant fails WebGL2 compilation, the browser sends at most one `{repair_index, repair_error}` follow-up (server-capped at `repair_attempts < 1` per preset) and rolls back or falls back to sibling presets if still broken. If a GPU driver resets the WebGL context during custom rendering, a `webglcontextlost` circuit breaker clears the custom program and switches back to Fog.
+- **Coordinated concurrency and priority -** `JobManager` serializes live generation behind `shader_sem` (`Semaphore(1)`), fails fast (`429 SHADER_BUSY`) on background `prefetch: true` calls whenever song analysis (`analysis_sem`) or another shader request is active, enforces a 6-request queue cap and a 5-second per-track cooldown on `{force: true}` **New Set** re-rolls, and cancels the child process cleanly if the browser aborts the request.
 
 ## Storage layout, security, and testing
 
@@ -302,6 +312,7 @@ All persistent server state lives in `--data-dir` (defaulting to the OS local ap
   cache/
     <sha256>/
       analysis.json   # Beats, bars, Gemini sections
+      shader.json     # Optional custom AI Visual shader
       audio.<ext>     # Local/library audio only
       art.<ext>       # Cover art or thumbnail
   tmp/

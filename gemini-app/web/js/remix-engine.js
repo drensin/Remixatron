@@ -1639,6 +1639,7 @@ export function buildVizPayload(beats, sections, durationSec) {
     return {
       start: Number(beat.start) || 0,
       duration: Math.max(0.02, Number(beat.duration) || 0.5),
+      isDownbeat: Boolean(beat.isDownbeat),
       segment: segIdx,
       cluster,
       jump_candidates: Array.isArray(beat.jumps) ? beat.jumps.slice() : [],

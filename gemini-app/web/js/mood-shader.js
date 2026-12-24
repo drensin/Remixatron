@@ -196,15 +196,150 @@ const FALLBACK_FOG_BANKS = [
 ];
 
 /**
- * Manages the Fog background renderer (WebGL2 primary, Canvas 2D fallback).
+ * Host GLSL ES 3.00 prefix prepended to every Gemini-generated `renderScene`
+ * shader body. Declares all 7 audio-reactive uniforms and 5 shared helpers so
+ * custom shaders focus strictly on artistic scene math.
+ * @const {string}
+ */
+export const CUSTOM_HOST_PREFIX = `#version 300 es
+precision highp float;
+
+uniform vec2 u_resolution;
+uniform float u_time;
+uniform float u_beatPulse;
+uniform float u_energy;
+uniform float u_brightness;
+uniform vec3 u_sectionColor;
+uniform float u_jumpPulse;
+
+out vec4 fragColor;
+
+mat2 rot2d(float a) {
+  float c = cos(a);
+  float s = sin(a);
+  return mat2(c, -s, s, c);
+}
+
+float hash21(vec2 p) {
+  p = fract(p * vec2(123.34, 456.21));
+  p += dot(p, p + 45.32);
+  return fract(p.x * p.y);
+}
+
+float noise2d(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), u.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), u.x),
+      u.y);
+}
+
+float fbm(vec2 p) {
+  float v = 0.0;
+  float a = 0.5;
+  mat2 m = mat2(0.8, 0.6, -0.6, 0.8);
+  for (int i = 0; i < 4; i++) {
+    v += a * noise2d(p);
+    p = m * p * 2.02;
+    a *= 0.5;
+  }
+  return v;
+}
+
+vec3 hsv2rgb(vec3 c) {
+  vec4 K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+  vec3 p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+  return c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+}
+`;
+
+/** Exact newline count of `CUSTOM_HOST_PREFIX` for WebGL line adjustment. */
+export const CUSTOM_HOST_PREFIX_LINES =
+    CUSTOM_HOST_PREFIX.split('\n').length - 1;
+
+/**
+ * Host GLSL ES 3.00 suffix appended after `renderScene(vec2 uv)`.
+ *
+ * Computes centered aspect-preserving `uv` (ring sits near `length(uv)=0.45`),
+ * sanitizes NaN/Inf outputs before tone-mapping, and applies a dark center
+ * vignette so the ring, cursor, countdown, and jump arcs stay crisp.
+ * @const {string}
+ */
+export const CUSTOM_HOST_SUFFIX = `
+void main() {
+  vec2 uv = (gl_FragCoord.xy - 0.5 * u_resolution) /
+      max(min(u_resolution.x, u_resolution.y), 1.0);
+  vec3 col = renderScene(uv);
+  if (any(isnan(col)) || any(isinf(col))) {
+    col = vec3(0.0);
+  }
+  col = max(col, vec3(0.0));
+  float r = length(uv);
+  float centerDip = mix(0.20, 1.0, smoothstep(0.30, 0.54, r));
+  col *= centerDip;
+  col = col / (1.0 + col * 0.65);
+  fragColor = vec4(clamp(col, 0.0, 0.90), 1.0);
+}
+`;
+
+/**
+ * Wraps a Gemini-generated `renderScene(vec2 uv)` body in the complete GLSL
+ * ES 3.00 host template.
+ *
+ * @param {string} glslBody Validated shader body string.
+ * @return {string} Complete fragment shader source ready for WebGL2.
+ */
+export function assembleCustomFragmentShader(glslBody) {
+  return `${CUSTOM_HOST_PREFIX}\n${String(glslBody || '')}\n` +
+      `${CUSTOM_HOST_SUFFIX}`;
+}
+
+/**
+ * Shifts WebGL2 compiler line numbers (`ERROR: 0:<line>:`) down by
+ * `prefixLines` so compiler diagnostics reference exact lines in `glsl_body`.
+ *
+ * @param {?string|undefined} log Raw WebGL info log.
+ * @param {number=} prefixLines Number of leading host lines (defaults to
+ *     `CUSTOM_HOST_PREFIX_LINES + 1`).
+ * @return {string} Line-adjusted diagnostic string.
+ */
+export function adjustShaderErrorLines(
+    log, prefixLines = CUSTOM_HOST_PREFIX_LINES + 1) {
+  const raw = String(log || '').trim();
+  if (!raw) {
+    return 'Shader compilation failed.';
+  }
+  return raw.replace(
+      /(\bERROR:\s*\d+:|\bline\s+)(\d+)/gi,
+      (_match, prefix, lineStr) => {
+        const lineNum = Number(lineStr);
+        if (!Number.isFinite(lineNum)) {
+          return `${prefix}${lineStr}`;
+        }
+        const adjusted = Math.max(1, lineNum - prefixLines);
+        return `${prefix}${adjusted}`;
+      });
+}
+
+/**
+ * Manages the Fog and Custom AI Visual background renderer (WebGL2 primary,
+ * Canvas 2D Fog fallback).
  */
 export class MoodShader {
   /**
    * @param {!HTMLCanvasElement} canvas Canvas element to render into.
+   * @param {{
+   *   onCustomContextLoss: ((function(): void)|undefined)
+   * }=} optOptions Optional lifecycle callbacks.
    */
-  constructor(canvas) {
+  constructor(canvas, optOptions = {}) {
     /** @private @const {!HTMLCanvasElement} */
     this.canvas_ = canvas;
+
+    /** @private @const {function(): void} */
+    this.onCustomContextLoss_ = optOptions.onCustomContextLoss || (() => {});
 
     /** @private {?WebGL2RenderingContext} */
     this.gl_ = null;
@@ -212,8 +347,20 @@ export class MoodShader {
     /** @private {?CanvasRenderingContext2D} */
     this.ctx2d_ = null;
 
-    /** @private {?WebGLProgram} */
+    /** @private {?WebGLProgram} Built-in Fog shader program. */
     this.program_ = null;
+
+    /** @private {?WebGLProgram} Optional compiled per-song custom program. */
+    this.customProgram_ = null;
+
+    /** @private {!Object<string, ?WebGLUniformLocation>} */
+    this.customUniforms_ = {};
+
+    /** @private {'fog'|'custom'} Active WebGL2 rendering program mode. */
+    this.activeMode_ = 'fog';
+
+    /** @private {?number} Track-relative clock origin for custom shaders. */
+    this.customTimeOriginSec_ = null;
 
     /** @private {?WebGLVertexArrayObject} */
     this.vao_ = null;
@@ -243,11 +390,23 @@ export class MoodShader {
         if (event && typeof event.preventDefault === 'function') {
           event.preventDefault();
         }
+        const hadCustom = Boolean(this.customProgram_);
+        const wasCustomMode = this.activeMode_ === 'custom';
         this.contextLost_ = true;
         this.program_ = null;
+        this.customProgram_ = null;
+        this.customUniforms_ = {};
+        this.customTimeOriginSec_ = null;
         this.vao_ = null;
         this.vbo_ = null;
         this.uniforms_ = {};
+        // Circuit breaker: if GPU context loss occurred while a custom shader
+        // was active, switch back to Fog so webglcontextrestored never
+        // crash-loops a TDR-triggering shader.
+        if (wasCustomMode && hadCustom) {
+          this.activeMode_ = 'fog';
+          this.onCustomContextLoss_();
+        }
       });
       this.canvas_.addEventListener('webglcontextrestored', () => {
         this.contextLost_ = false;
@@ -256,6 +415,140 @@ export class MoodShader {
         }
       });
     }
+  }
+
+  /**
+   * Switches between built-in `'fog'` and compiled `'custom'` shader programs.
+   *
+   * @param {'fog'|'custom'} mode Desired shader program mode.
+   */
+  setMode(mode) {
+    this.activeMode_ = mode === 'custom' ? 'custom' : 'fog';
+  }
+
+  /**
+   * Returns true when a live, non-lost WebGL2 context is ready for shaders.
+   *
+   * @return {boolean} Whether WebGL2 custom shaders can compile and draw.
+   */
+  hasWebGL2() {
+    return Boolean(
+        this.gl_ && !this.contextLost_ &&
+        !(typeof this.gl_.isContextLost === 'function' &&
+          this.gl_.isContextLost()));
+  }
+
+  /**
+   * Returns true when a compiled custom per-song WebGL2 program is resident.
+   *
+   * @return {boolean} Whether a custom program is ready to render.
+   */
+  hasCustomShader() {
+    return Boolean(this.hasWebGL2() && this.customProgram_);
+  }
+
+  /**
+   * Compiles and links a Gemini-generated `renderScene(vec2 uv)` body inside
+   * the shared WebGL2 context, preserving any previously compiled custom
+   * program on compilation failure.
+   *
+   * @param {string} glslBody Validated GLSL body string.
+   * @return {{ok: boolean, reason: ?string, error: ?string}} Compile outcome.
+   */
+  setCustomShader(glslBody) {
+    if (!this.gl_) {
+      return {ok: false, reason: 'webgl_unavailable', error: null};
+    }
+    const gl = this.gl_;
+    const isLost = () => this.contextLost_ ||
+        (typeof gl.isContextLost === 'function' && gl.isContextLost());
+    if (isLost()) {
+      return {ok: false, reason: 'context_lost', error: null};
+    }
+
+    const vert = this.compileShaderQuiet_(gl.VERTEX_SHADER, VERTEX_SHADER_SRC);
+    if (!vert.shader) {
+      if (isLost()) {
+        return {ok: false, reason: 'context_lost', error: null};
+      }
+      return {
+        ok: false,
+        reason: 'compile_error',
+        error: adjustShaderErrorLines(vert.log, 0),
+      };
+    }
+
+    const fragSrc = assembleCustomFragmentShader(glslBody);
+    const frag = this.compileShaderQuiet_(gl.FRAGMENT_SHADER, fragSrc);
+    if (!frag.shader) {
+      gl.deleteShader(vert.shader);
+      if (isLost()) {
+        return {ok: false, reason: 'context_lost', error: null};
+      }
+      return {
+        ok: false,
+        reason: 'compile_error',
+        error: adjustShaderErrorLines(frag.log),
+      };
+    }
+
+    const program = gl.createProgram();
+    if (!program) {
+      gl.deleteShader(vert.shader);
+      gl.deleteShader(frag.shader);
+      return {
+        ok: false,
+        reason: isLost() ? 'context_lost' : 'compile_error',
+        error: isLost() ? null : 'Could not allocate WebGL2 shader program.',
+      };
+    }
+
+    gl.attachShader(program, vert.shader);
+    gl.attachShader(program, frag.shader);
+    gl.linkProgram(program);
+    gl.deleteShader(vert.shader);
+    gl.deleteShader(frag.shader);
+
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+      const linkLog = gl.getProgramInfoLog(program);
+      gl.deleteProgram(program);
+      if (isLost()) {
+        return {ok: false, reason: 'context_lost', error: null};
+      }
+      return {
+        ok: false,
+        reason: 'compile_error',
+        error: adjustShaderErrorLines(linkLog || 'Shader link failed.', 0),
+      };
+    }
+
+    if (this.customProgram_) {
+      gl.deleteProgram(this.customProgram_);
+    }
+    this.customProgram_ = program;
+    this.customUniforms_ = {
+      u_resolution: gl.getUniformLocation(program, 'u_resolution'),
+      u_time: gl.getUniformLocation(program, 'u_time'),
+      u_beatPulse: gl.getUniformLocation(program, 'u_beatPulse'),
+      u_energy: gl.getUniformLocation(program, 'u_energy'),
+      u_brightness: gl.getUniformLocation(program, 'u_brightness'),
+      u_sectionColor: gl.getUniformLocation(program, 'u_sectionColor'),
+      u_jumpPulse: gl.getUniformLocation(program, 'u_jumpPulse'),
+    };
+    this.customTimeOriginSec_ = null;
+    return {ok: true, reason: null, error: null};
+  }
+
+  /**
+   * Releases any compiled per-song custom WebGL2 program cleanly.
+   */
+  clearCustomShader() {
+    if (this.gl_ && this.customProgram_ && !this.contextLost_) {
+      this.gl_.deleteProgram(this.customProgram_);
+    }
+    this.customProgram_ = null;
+    this.customUniforms_ = {};
+    this.customTimeOriginSec_ = null;
   }
 
   /**
@@ -372,16 +665,52 @@ export class MoodShader {
   }
 
   /**
-   * Renders one frame of the atmospheric fog background.
+   * Renders one frame of either the active custom AI shader (when compiled and
+   * selected) or the built-in atmospheric Fog renderer.
    *
-   * @param {number} time Elapsed seconds for noise animation.
+   * @param {number} time Elapsed monotonic seconds.
    * @param {number} energy Normalized musical energy in [0, 1].
    * @param {number} centroid Normalized spectral centroid in [0, 1].
    * @param {!Array<number>} color Base RGB floats `[r, g, b]` in [0, 1].
-   * @param {number} novelty Section-transition novelty flash in [0, 1].
+   * @param {number} novelty Section-transition or jump pulse in [0, 1].
+   * @param {number=} optBeatPulse Beat-synced decay pulse in [0, 1].
    */
-  render(time, energy, centroid, color, novelty) {
+  render(time, energy, centroid, color, novelty, optBeatPulse = 0) {
     if (this.contextLost_) {
+      return;
+    }
+    if (this.activeMode_ === 'custom' && this.gl_ && this.customProgram_) {
+      const gl = this.gl_;
+      const u = this.customUniforms_;
+      if (this.customTimeOriginSec_ === null) {
+        this.customTimeOriginSec_ = time;
+      }
+      const relTime = Math.max(0, time - this.customTimeOriginSec_) % 86400;
+      gl.useProgram(this.customProgram_);
+      if (u.u_resolution !== null) {
+        gl.uniform2f(u.u_resolution, this.canvas_.width, this.canvas_.height);
+      }
+      if (u.u_time !== null) {
+        gl.uniform1f(u.u_time, relTime);
+      }
+      if (u.u_beatPulse !== null) {
+        gl.uniform1f(u.u_beatPulse, optBeatPulse);
+      }
+      if (u.u_energy !== null) {
+        gl.uniform1f(u.u_energy, energy);
+      }
+      if (u.u_brightness !== null) {
+        gl.uniform1f(u.u_brightness, centroid);
+      }
+      if (u.u_sectionColor !== null) {
+        gl.uniform3fv(u.u_sectionColor, color);
+      }
+      if (u.u_jumpPulse !== null) {
+        gl.uniform1f(u.u_jumpPulse, novelty);
+      }
+      gl.bindVertexArray(this.vao_);
+      gl.drawArrays(gl.TRIANGLES, 0, 6);
+      gl.bindVertexArray(null);
       return;
     }
     if (this.gl_ && this.program_) {
@@ -461,6 +790,31 @@ export class MoodShader {
   }
 
   /**
+   * Compiles a single GLSL shader stage without logging recoverable errors to
+   * the browser console (used by `setCustomShader` for 1-shot AI repair).
+   *
+   * @private
+   * @param {number} type `gl.VERTEX_SHADER` or `gl.FRAGMENT_SHADER`.
+   * @param {string} source GLSL source code.
+   * @return {{shader: ?WebGLShader, log: ?string}} Compiled shader or log.
+   */
+  compileShaderQuiet_(type, source) {
+    const gl = this.gl_;
+    const shader = gl.createShader(type);
+    if (!shader) {
+      return {shader: null, log: 'Could not allocate WebGL2 shader object.'};
+    }
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      const log = gl.getShaderInfoLog(shader);
+      gl.deleteShader(shader);
+      return {shader: null, log};
+    }
+    return {shader, log: null};
+  }
+
+  /**
    * Compiles a single GLSL shader stage.
    *
    * @private
@@ -469,17 +823,12 @@ export class MoodShader {
    * @return {?WebGLShader} Compiled shader or null on error.
    */
   compileShader_(type, source) {
-    const gl = this.gl_;
-    const shader = gl.createShader(type);
-    gl.shaderSource(shader, source);
-    gl.compileShader(shader);
-    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-      console.error(
-          '[MoodShader] Compile failed:', gl.getShaderInfoLog(shader));
-      gl.deleteShader(shader);
+    const res = this.compileShaderQuiet_(type, source);
+    if (!res.shader) {
+      console.error('[MoodShader] Compile failed:', res.log);
       return null;
     }
-    return shader;
+    return res.shader;
   }
 
   /**

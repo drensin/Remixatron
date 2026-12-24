@@ -8,19 +8,29 @@
 
 pub mod agy;
 pub mod rest;
+pub mod shader;
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::audio::{is_gemini_native_ext, mime_for_audio_ext};
 use crate::beat_tracker::bars::{bar_index_to_seconds, format_bar_table_for_prompt, BarEntry};
+use crate::cache::AnalysisDocument;
 use crate::downloader::{find_binary, transcode_listening_mp3};
+use crate::gemini::shader::{
+    agy_shader_json_schema, agy_shader_set_json_schema, build_shader_repair_prompt,
+    build_shader_set_prompt, rest_shader_openapi_schema, rest_shader_set_openapi_schema,
+    sanitize_theme_title, validate_and_sanitize_glsl_body, validate_shader_set, RawGeminiShader,
+    RawGeminiShaderSet,
+};
 
 /// Raw size threshold above which audio is compressed to a 64 kbps mono MP3
 /// before sending to Gemini (~12 MB raw stays safely below 14 MB / 20 MB b64).
@@ -83,6 +93,39 @@ pub struct ResolvedSection {
 pub struct GeminiMapResult {
     /// Validated sections with resolved timestamps in seconds.
     pub sections: Vec<ResolvedSection>,
+    /// Backend tag (`"agy"`, `"api"`, or `"mock"`).
+    pub backend_name: String,
+    /// Concrete model version or CLI model ID used.
+    pub model_used: String,
+}
+
+/// Single validated custom WebGL2 shader variant returned by Gemini.
+#[derive(Debug, Clone)]
+pub struct ValidatedShaderVariant {
+    /// Sanitized human-readable creative visual theme caption.
+    pub theme_title: String,
+    /// Validated GLSL ES 3.00 `vec3 renderScene(vec2 uv) { ... }` body.
+    pub glsl_body: String,
+}
+
+/// Output returned by `GeminiBackend::generate_shader_set`.
+#[derive(Debug, Clone)]
+pub struct GeminiShaderSetResult {
+    /// Between 1 and 3 validated custom shader variants.
+    pub variants: Vec<ValidatedShaderVariant>,
+    /// Backend tag (`"agy"`, `"api"`, or `"mock"`).
+    pub backend_name: String,
+    /// Concrete model version or CLI model ID used.
+    pub model_used: String,
+}
+
+/// Output returned by `GeminiBackend::repair_shader_variant`.
+#[derive(Debug, Clone)]
+pub struct GeminiShaderResult {
+    /// Sanitized human-readable creative visual theme caption.
+    pub theme_title: String,
+    /// Validated GLSL ES 3.00 `vec3 renderScene(vec2 uv) { ... }` body.
+    pub glsl_body: String,
     /// Backend tag (`"agy"`, `"api"`, or `"mock"`).
     pub backend_name: String,
     /// Concrete model version or CLI model ID used.
@@ -264,6 +307,259 @@ impl GeminiBackend {
             }
         }
         Err(last_err.unwrap_or_else(|| anyhow!("GEMINI_FAILED: Section mapping failed.")))
+    }
+
+    /// Shared text-only structured JSON transport across `Agy` (`--sandbox`,
+    /// no workspace directory) and `Rest` backends.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_structured_text<T: DeserializeOwned>(
+        &self,
+        prompt: &str,
+        agy_schema: &Value,
+        rest_schema: Value,
+        temperature: f32,
+        max_output_tokens: Option<u32>,
+        agy_print_timeout: &str,
+        agy_outer_timeout: Duration,
+        rest_timeout: Duration,
+        tmp_root: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<(T, &'static str, String)> {
+        match self {
+            Self::Agy { binary, model } => {
+                let (parsed, model_used) = agy::run_agy_structured::<T>(
+                    binary,
+                    model,
+                    prompt,
+                    agy_schema,
+                    None,
+                    agy_print_timeout,
+                    agy_outer_timeout,
+                    tmp_root,
+                    cancel,
+                )
+                .await?;
+                Ok((parsed, "agy", model_used))
+            }
+            Self::Rest {
+                api_key,
+                model,
+                thinking_level,
+            } => {
+                let (parsed, model_used) = rest::run_rest_structured::<T>(
+                    api_key,
+                    model,
+                    thinking_level,
+                    prompt,
+                    rest_schema,
+                    None,
+                    temperature,
+                    max_output_tokens,
+                    rest_timeout,
+                    cancel,
+                )
+                .await?;
+                Ok((parsed, "api", model_used))
+            }
+            Self::None => Err(anyhow!(
+                "GEMINI_NOT_CONFIGURED: Neither `agy` CLI nor GEMINI_API_KEY is available."
+            )),
+            Self::Mock(_) => unreachable!(),
+        }
+    }
+
+    /// Generates up to 3 visually contrasting per-song custom WebGL2 GLSL ES
+    /// 3.00 fragment shaders grounded in `analysis`, validating each variant
+    /// independently and retrying at most once on `GEMINI_INVALID_OUTPUT` when
+    /// `allow_retry` is true (interactive calls retry once; background
+    /// prefetches use 1 attempt max).
+    pub async fn generate_shader_set(
+        &self,
+        analysis: &AnalysisDocument,
+        previous_themes: &[String],
+        allow_retry: bool,
+        tmp_root: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<GeminiShaderSetResult> {
+        if let Self::Mock(_) = self {
+            let specs: [(&str, &str); 3] = if !previous_themes.is_empty() {
+                [
+                    (
+                        "Velvet Nebula Drift",
+                        "vec3 renderScene(vec2 uv) {\n  vec2 p = rot2d(u_time * 0.2) * uv;\n  float n = fbm(p * 3.0 + vec2(u_time * 0.15, 0.0));\n  return mix(u_sectionColor, vec3(0.9, 0.45, 0.2), n) * (0.45 + 0.35 * u_energy + 0.12 * u_beatPulse);\n}",
+                    ),
+                    (
+                        "Crystal Prism Lattice",
+                        "vec3 renderScene(vec2 uv) {\n  vec2 p = rot2d(-u_time * 0.25) * uv;\n  float g = abs(sin(p.x * 12.0 + u_time) * cos(p.y * 12.0));\n  return u_sectionColor * (0.2 + 0.7 * g) * (0.5 + 0.4 * u_brightness + 0.1 * u_jumpPulse);\n}",
+                    ),
+                    (
+                        "Solar Ember Cascade",
+                        "vec3 renderScene(vec2 uv) {\n  vec2 cell = fract(uv * 5.0 + vec2(0.0, u_time * 0.3)) - 0.5;\n  float spark = smoothstep(0.28, 0.02, length(cell));\n  return mix(u_sectionColor * 0.3, vec3(1.0, 0.75, 0.25), spark) * (0.4 + 0.5 * u_energy);\n}",
+                    ),
+                ]
+            } else {
+                [
+                    (
+                        "Neon Horizon Mist",
+                        "vec3 renderScene(vec2 uv) {\n  float r = length(uv);\n  float n = fbm(uv * 2.5 + vec2(0.0, u_time * 0.25));\n  return u_sectionColor * n * (0.5 + 0.35 * u_energy + 0.12 * u_beatPulse) * smoothstep(1.3, 0.15, r);\n}",
+                    ),
+                    (
+                        "Obsidian Halo Rings",
+                        "vec3 renderScene(vec2 uv) {\n  float r = length(uv);\n  float rings = 0.5 + 0.5 * sin(r * 24.0 - u_time * 2.0);\n  return u_sectionColor * rings * (0.35 + 0.45 * u_brightness + 0.15 * u_jumpPulse);\n}",
+                    ),
+                    (
+                        "Starlight Drift Grid",
+                        "vec3 renderScene(vec2 uv) {\n  vec2 cell = fract(uv * 6.0 + vec2(u_time * 0.12, -u_time * 0.18)) - 0.5;\n  float d = smoothstep(0.25, 0.02, length(cell));\n  return (u_sectionColor * 0.35 + vec3(0.7, 0.85, 1.0) * d) * (0.45 + 0.4 * u_energy);\n}",
+                    ),
+                ]
+            };
+            let mut variants = Vec::with_capacity(3);
+            for (title, body) in specs {
+                let glsl_body = validate_and_sanitize_glsl_body(body)?;
+                variants.push(ValidatedShaderVariant {
+                    theme_title: title.to_string(),
+                    glsl_body,
+                });
+            }
+            return Ok(GeminiShaderSetResult {
+                variants,
+                backend_name: "mock".to_string(),
+                model_used: "mock-gemini".to_string(),
+            });
+        }
+
+        if matches!(self, Self::None) {
+            return Err(anyhow!(
+                "GEMINI_NOT_CONFIGURED: Neither `agy` CLI nor GEMINI_API_KEY is available."
+            ));
+        }
+
+        let prompt = build_shader_set_prompt(analysis, previous_themes);
+        let agy_schema = agy_shader_set_json_schema();
+        let max_attempts = if allow_retry { 2 } else { 1 };
+
+        let mut last_err = None;
+        for attempt in 0..max_attempts {
+            let attempt_res = match self
+                .run_structured_text::<RawGeminiShaderSet>(
+                    &prompt,
+                    &agy_schema,
+                    rest_shader_set_openapi_schema(),
+                    0.9,
+                    Some(12_288),
+                    "150s",
+                    Duration::from_secs(165),
+                    Duration::from_secs(150),
+                    tmp_root,
+                    cancel,
+                )
+                .await
+            {
+                Ok((raw, backend_name, model_used)) => {
+                    validate_shader_set(raw).map(|pairs| GeminiShaderSetResult {
+                        variants: pairs
+                            .into_iter()
+                            .map(|(theme_title, glsl_body)| ValidatedShaderVariant {
+                                theme_title,
+                                glsl_body,
+                            })
+                            .collect(),
+                        backend_name: backend_name.to_string(),
+                        model_used,
+                    })
+                }
+                Err(err) => Err(err),
+            };
+
+            match attempt_res {
+                Ok(result) => return Ok(result),
+                Err(err) => {
+                    let retryable = err.to_string().contains("GEMINI_INVALID_OUTPUT");
+                    last_err = Some(err);
+                    if !retryable || attempt + 1 >= max_attempts || cancel.is_cancelled() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("GEMINI_FAILED: Custom shader generation failed.")))
+    }
+
+    /// Runs targeted one-shot WebGL2 compiler error repair on a single variant,
+    /// validating static GPU safety bounds and retrying at most once on
+    /// `GEMINI_INVALID_OUTPUT`.
+    pub async fn repair_shader_variant(
+        &self,
+        theme_title: &str,
+        failed_glsl: &str,
+        repair_error: &str,
+        tmp_root: &Path,
+        cancel: &CancellationToken,
+    ) -> Result<GeminiShaderResult> {
+        if let Self::Mock(_) = self {
+            let glsl = "vec3 renderScene(vec2 uv) {\n  float r = length(uv);\n  float w = fbm(uv * 3.2 + vec2(u_time * 0.22, 0.0));\n  return u_sectionColor * (0.25 + 0.55 * w) * (0.6 + 0.15 * u_beatPulse) * smoothstep(1.2, 0.2, r);\n}";
+            let validated = validate_and_sanitize_glsl_body(glsl)?;
+            return Ok(GeminiShaderResult {
+                theme_title: sanitize_theme_title(theme_title),
+                glsl_body: validated,
+                backend_name: "mock".to_string(),
+                model_used: "mock-gemini".to_string(),
+            });
+        }
+
+        if matches!(self, Self::None) {
+            return Err(anyhow!(
+                "GEMINI_NOT_CONFIGURED: Neither `agy` CLI nor GEMINI_API_KEY is available."
+            ));
+        }
+
+        let prompt = build_shader_repair_prompt(theme_title, failed_glsl, repair_error);
+        let agy_schema = agy_shader_json_schema();
+
+        let mut last_err = None;
+        for attempt in 0..2 {
+            let attempt_res = match self
+                .run_structured_text::<RawGeminiShader>(
+                    &prompt,
+                    &agy_schema,
+                    rest_shader_openapi_schema(),
+                    0.0,
+                    None,
+                    "90s",
+                    Duration::from_secs(105),
+                    Duration::from_secs(90),
+                    tmp_root,
+                    cancel,
+                )
+                .await
+            {
+                Ok((raw, backend_name, model_used)) => {
+                    validate_and_sanitize_glsl_body(&raw.glsl_body).map(|glsl_body| {
+                        GeminiShaderResult {
+                            theme_title: sanitize_theme_title(&raw.theme_title),
+                            glsl_body,
+                            backend_name: backend_name.to_string(),
+                            model_used,
+                        }
+                    })
+                }
+                Err(err) => Err(err),
+            };
+
+            match attempt_res {
+                Ok(result) => return Ok(result),
+                Err(err) => {
+                    let retryable = err.to_string().contains("GEMINI_INVALID_OUTPUT");
+                    last_err = Some(err);
+                    if !retryable || attempt == 1 || cancel.is_cancelled() {
+                        break;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("GEMINI_FAILED: Custom shader repair failed.")))
     }
 }
 

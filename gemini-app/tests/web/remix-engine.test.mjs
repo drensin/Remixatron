@@ -18,6 +18,12 @@ import {
 } from '../../web/js/main.js';
 import {MistEffect} from '../../web/js/mist.js';
 import {
+  adjustShaderErrorLines,
+  assembleCustomFragmentShader,
+  CUSTOM_HOST_PREFIX_LINES,
+  MoodShader,
+} from '../../web/js/mood-shader.js';
+import {
   buildJumpGraph,
   buildVizPayload,
   computeBeatAcousticFeatures,
@@ -941,12 +947,14 @@ test('per-song browser settings isolate tracks, prune defaults, and sanitize',
       // Customizing track A never bleeds into track B.
       saveTrackSettings(
           trackA,
-          {bgMode: 'lava', remixStyle: 'strict', remixVariety: 'often'},
+          {bgMode: 'lava', remixStyle: 'strict', remixVariety: 'often',
+            shaderVariant: 2},
           fakeStorage);
       assert.deepEqual(loadTrackSettings(trackA, fakeStorage), {
         bgMode: 'lava',
         remixStyle: 'strict',
         remixVariety: 'often',
+        shaderVariant: 2,
       });
       assert.deepEqual(
           loadTrackSettings(trackB, fakeStorage), DEFAULT_TRACK_SETTINGS);
@@ -959,12 +967,397 @@ test('per-song browser settings isolate tracks, prune defaults, and sanitize',
           fakeStorage.getItem('remixatron.trackSettings.v1'));
       assert.equal(trackA in rawMap, false);
 
-      // Invalid values sanitize safely back to defaults.
+      // Invalid values sanitize safely back to defaults (including non-int
+      // and out-of-range shaderVariant values).
       assert.deepEqual(
           sanitizeTrackSettings({
             bgMode: 'invalid',
             remixStyle: 'chaos',
             remixVariety: 'sometimes',
+            shaderVariant: 5,
           }),
           DEFAULT_TRACK_SETTINGS);
+      assert.equal(sanitizeTrackSettings({shaderVariant: true}).shaderVariant,
+          0);
+      assert.equal(sanitizeTrackSettings({shaderVariant: null}).shaderVariant,
+          0);
+      assert.equal(sanitizeTrackSettings({shaderVariant: -1}).shaderVariant, 0);
+
+      // Custom AI Visual background mode and preset index persist cleanly.
+      assert.deepEqual(
+          sanitizeTrackSettings({
+            bgMode: 'custom',
+            remixStyle: 'strict',
+            remixVariety: 'balanced',
+            shaderVariant: 1,
+          }),
+          {
+            bgMode: 'custom',
+            remixStyle: 'strict',
+            remixVariety: 'balanced',
+            shaderVariant: 1,
+          });
+    });
+
+/**
+ * Creates a fake WebGL2 canvas + rendering context for testing `MoodShader`
+ * custom shader compilation, uniform uploads, error preservation, and context
+ * loss circuit-breaker behavior in Node.
+ *
+ * @param {{
+ *   webgl2: (boolean|undefined),
+ *   failNextCustomFragment: (boolean|undefined),
+ *   customFragmentLog: (string|undefined),
+ *   nullUniforms: (!Array<string>|undefined)
+ * }=} optConfig Test harness configuration.
+ * @return {!Object} Fake canvas, GL mock, listener trigger, and call counters.
+ */
+function createFakeWebGL2Canvas(optConfig = {}) {
+  const listeners = new Map();
+  const state = {
+    contextLost: false,
+    failNextCustomFragment: Boolean(optConfig.failNextCustomFragment),
+    customFragmentLog: optConfig.customFragmentLog ||
+        `ERROR: 0:${CUSTOM_HOST_PREFIX_LINES + 5}: 'foo' : undeclared`,
+    nullUniforms: new Set(optConfig.nullUniforms || []),
+    webgl2Requests: 0,
+    usedPrograms: [],
+    deletedPrograms: [],
+    uploadedUniforms: new Map(),
+    drawCalls: 0,
+    nextProgramId: 1,
+    nextShaderId: 1,
+  };
+
+  const gl = {
+    VERTEX_SHADER: 0x8B31,
+    FRAGMENT_SHADER: 0x8B30,
+    COMPILE_STATUS: 0x8B81,
+    LINK_STATUS: 0x8B82,
+    ARRAY_BUFFER: 0x8892,
+    STATIC_DRAW: 0x88E4,
+    FLOAT: 0x1406,
+    TRIANGLES: 0x0004,
+    isContextLost: () => state.contextLost,
+    createShader(type) {
+      return {id: state.nextShaderId++, type, src: '', ok: true, log: ''};
+    },
+    shaderSource(shader, src) {
+      shader.src = src;
+    },
+    compileShader(shader) {
+      if (shader.type === gl.FRAGMENT_SHADER &&
+          shader.src.includes('renderScene(uv)') &&
+          state.failNextCustomFragment) {
+        state.failNextCustomFragment = false;
+        shader.ok = false;
+        shader.log = state.customFragmentLog;
+      }
+    },
+    getShaderParameter(shader, param) {
+      return param === gl.COMPILE_STATUS ? shader.ok : true;
+    },
+    getShaderInfoLog(shader) {
+      return shader.log;
+    },
+    deleteShader() {},
+    createProgram() {
+      return {id: state.nextProgramId++, shaders: [], linked: true};
+    },
+    attachShader(program, shader) {
+      program.shaders.push(shader);
+    },
+    linkProgram() {},
+    getProgramParameter(program, param) {
+      return param === gl.LINK_STATUS ? program.linked : true;
+    },
+    getProgramInfoLog() {
+      return '';
+    },
+    deleteProgram(program) {
+      state.deletedPrograms.push(program);
+    },
+    getUniformLocation(program, name) {
+      if (state.nullUniforms.has(name)) {
+        return null;
+      }
+      return {programId: program.id, name};
+    },
+    createVertexArray() {
+      return {vao: 1};
+    },
+    bindVertexArray() {},
+    createBuffer() {
+      return {vbo: 1};
+    },
+    bindBuffer() {},
+    bufferData() {},
+    enableVertexAttribArray() {},
+    vertexAttribPointer() {},
+    viewport() {},
+    useProgram(program) {
+      state.usedPrograms.push(program);
+    },
+    uniform1f(loc, v) {
+      if (!loc) {
+        throw new Error('uniform1f called with null location');
+      }
+      state.uploadedUniforms.set(loc.name, v);
+    },
+    uniform2f(loc, a, b) {
+      if (!loc) {
+        throw new Error('uniform2f called with null location');
+      }
+      state.uploadedUniforms.set(loc.name, [a, b]);
+    },
+    uniform3fv(loc, v) {
+      if (!loc) {
+        throw new Error('uniform3fv called with null location');
+      }
+      state.uploadedUniforms.set(loc.name, Array.from(v));
+    },
+    drawArrays() {
+      state.drawCalls += 1;
+    },
+  };
+
+  const fallback2d = createFakeCanvas(400, 300).ctx;
+  const canvas = {
+    width: 400,
+    height: 300,
+    style: {display: 'block'},
+    addEventListener(type, fn) {
+      if (!listeners.has(type)) {
+        listeners.set(type, []);
+      }
+      listeners.get(type).push(fn);
+    },
+    dispatchEvent(type, evt = {}) {
+      for (const fn of listeners.get(type) || []) {
+        fn(evt);
+      }
+    },
+    getContext(kind) {
+      if (kind === 'webgl2') {
+        state.webgl2Requests += 1;
+        return optConfig.webgl2 === false ? null : gl;
+      }
+      if (kind === '2d') {
+        return fallback2d;
+      }
+      return null;
+    },
+  };
+
+  return {canvas, gl, state};
+}
+
+test('assembleCustomFragmentShader and adjustShaderErrorLines format cleanly',
+    () => {
+      const body = 'vec3 renderScene(vec2 uv) {\n  return u_sectionColor;\n}';
+      const src = assembleCustomFragmentShader(body);
+      assert.ok(src.startsWith('#version 300 es\n'));
+      assert.ok(src.includes('uniform float u_beatPulse;'));
+      assert.ok(src.includes('vec3 col = renderScene(uv);'));
+      assert.ok(src.includes('isnan(col)'));
+      assert.ok(src.includes('isinf(col)'));
+
+      const rawLine = CUSTOM_HOST_PREFIX_LINES + 6;
+      const adjusted = adjustShaderErrorLines(
+          `ERROR: 0:${rawLine}: 'bad' : syntax error`);
+      assert.equal(adjusted, 'ERROR: 0:5: \'bad\' : syntax error');
+      assert.equal(adjustShaderErrorLines('ERROR: 0:2: tiny'),
+          'ERROR: 0:1: tiny');
+      assert.equal(adjustShaderErrorLines(''), 'Shader compilation failed.');
+    });
+
+test('MoodShader custom shader lifecycle, quiet repair errors, and TDR guard',
+    () => {
+      let contextLossCalls = 0;
+      const fake = createFakeWebGL2Canvas({
+        nullUniforms: ['u_brightness'],
+      });
+      const shader = new MoodShader(fake.canvas, {
+        onCustomContextLoss: () => {
+          contextLossCalls += 1;
+        },
+      });
+      assert.equal(shader.initWebGL(), true);
+      assert.equal(shader.hasWebGL2(), true);
+      assert.equal(shader.hasCustomShader(), false);
+
+      // Valid custom shader compiles, renders with null-uniform guard, and
+      // uploads u_beatPulse.
+      const ok1 = shader.setCustomShader(
+          'vec3 renderScene(vec2 uv) { return u_sectionColor; }');
+      assert.deepEqual(ok1, {ok: true, reason: null, error: null});
+      assert.equal(shader.hasCustomShader(), true);
+
+      shader.setMode('custom');
+      shader.render(10.5, 0.7, 0.4, [0.1, 0.8, 0.9], 0.25, 0.85);
+      assert.equal(fake.state.drawCalls, 1);
+      assert.equal(fake.state.uploadedUniforms.get('u_beatPulse'), 0.85);
+      assert.equal(fake.state.uploadedUniforms.get('u_time'), 0);
+      assert.equal(fake.state.uploadedUniforms.has('u_brightness'), false);
+
+      // Switching back to Fog uses built-in program without deleting custom.
+      shader.setMode('fog');
+      shader.render(11.0, 0.6, 0.5, [0.2, 0.5, 0.9], 0.1, 0.5);
+      assert.equal(shader.hasCustomShader(), true);
+      assert.notEqual(
+          fake.state.usedPrograms[0].id, fake.state.usedPrograms[1].id);
+
+      // Compile error preserves prior custom program and logs 0 console.error.
+      const origConsoleError = console.error;
+      const loggedErrors = [];
+      console.error = (...args) => loggedErrors.push(args);
+      try {
+        fake.state.failNextCustomFragment = true;
+        const bad = shader.setCustomShader(
+            'vec3 renderScene(vec2 uv) { return foo; }');
+        assert.equal(bad.ok, false);
+        assert.equal(bad.reason, 'compile_error');
+        assert.ok(bad.error.includes('ERROR: 0:4:'));
+        assert.equal(loggedErrors.length, 0);
+        assert.equal(shader.hasCustomShader(), true);
+      } finally {
+        console.error = origConsoleError;
+      }
+
+      // Context loss while rendering custom mode trips circuit breaker once.
+      shader.setMode('custom');
+      fake.state.contextLost = true;
+      let prevented = false;
+      fake.canvas.dispatchEvent('webglcontextlost', {
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      assert.equal(prevented, true);
+      assert.equal(contextLossCalls, 1);
+      assert.equal(shader.hasWebGL2(), false);
+      assert.equal(shader.hasCustomShader(), false);
+
+      // Context unavailable reports webgl_unavailable cleanly.
+      const noGl = createFakeWebGL2Canvas({webgl2: false});
+      const fallbackShader = new MoodShader(noGl.canvas);
+      assert.equal(fallbackShader.initWebGL(), true);
+      assert.equal(fallbackShader.hasWebGL2(), false);
+      assert.deepEqual(
+          fallbackShader.setCustomShader(
+              'vec3 renderScene(vec2 uv) { return vec3(0.0); }'),
+          {ok: false, reason: 'webgl_unavailable', error: null});
+    });
+
+test('InfiniteJukeboxViz custom mode preserves lazy WebGL2 init invariant',
+    () => {
+      const jukeboxCanvas = createFakeCanvas(800, 600);
+      const syncOverlay = createFakeCanvas(800, 600);
+      const lavaCanvas = createFakeCanvas(800, 600);
+      const bgFake = createFakeWebGL2Canvas();
+
+      const viz = new InfiniteJukeboxViz(jukeboxCanvas, {
+        syncOverlay,
+        lavaCanvas,
+        bgShaderCanvas: bgFake.canvas,
+        createCanvas: () => createFakeCanvas(128, 128),
+      });
+
+      // Checking hasCustomShader() or calling clear() in 'none' mode must NOT
+      // allocate a WebGL2 context.
+      assert.equal(viz.hasCustomShader(), false);
+      viz.clear();
+      assert.equal(bgFake.state.webgl2Requests, 0);
+
+      // Entering 'custom' lazily allocates WebGL2 once and compiles cleanly.
+      viz.setVizMode('custom');
+      assert.equal(bgFake.state.webgl2Requests, 1);
+      assert.equal(viz.hasWebGL2(), true);
+      assert.equal(
+          viz.setCustomShader(
+              'vec3 renderScene(vec2 uv) { return u_sectionColor; }').ok,
+          true);
+      assert.equal(viz.hasCustomShader(), true);
+
+      // Toggling Fog -> AI Visual keeps the compiled program alive.
+      viz.setVizMode('fog');
+      assert.equal(viz.hasCustomShader(), true);
+      viz.setVizMode('custom');
+      assert.equal(viz.hasCustomShader(), true);
+
+      // clear() releases the custom shader for the next song.
+      viz.clear();
+      assert.equal(viz.hasCustomShader(), false);
+    });
+
+test('buildVizPayload propagates isDownbeat and viz breathes gently on bars',
+    () => {
+      const payload = buildVizPayload(
+          [
+            {start: 0.0, duration: 0.5, isDownbeat: false, sectionIndex: 0,
+              jumps: []},
+            {start: 0.5, duration: 0.5, isDownbeat: true, sectionIndex: 0,
+              jumps: []},
+            {start: 1.0, duration: 0.5, isDownbeat: false, sectionIndex: 0,
+              jumps: []},
+            {start: 1.5, duration: 0.5, isDownbeat: false, sectionIndex: 0,
+              jumps: []},
+            {start: 2.0, duration: 0.5, isDownbeat: false, sectionIndex: 0,
+              jumps: []},
+            {start: 2.5, duration: 0.5, isDownbeat: true, sectionIndex: 0,
+              jumps: []},
+          ],
+          [{id: 'v1', label: 'Verse 1', sectionType: 'verse', start: 0,
+            end: 3}],
+          3.0);
+      assert.equal(payload.beats[0].isDownbeat, false);
+      assert.equal(payload.beats[1].isDownbeat, true);
+
+      const jukeboxCanvas = createFakeCanvas(800, 600);
+      const syncOverlay = createFakeCanvas(800, 600);
+      const lavaCanvas = createFakeCanvas(800, 600);
+      const bgFake = createFakeWebGL2Canvas();
+      const viz = new InfiniteJukeboxViz(jukeboxCanvas, {
+        syncOverlay,
+        lavaCanvas,
+        bgShaderCanvas: bgFake.canvas,
+        createCanvas: () => createFakeCanvas(128, 128),
+      });
+      viz.setData(payload, new Float32Array(72).fill(0.5));
+      viz.setVizMode('custom');
+      viz.setCustomShader(
+          'vec3 renderScene(vec2 uv) { return u_sectionColor * u_beatPulse; }');
+
+      // Paused downbeat must NOT trigger breathing pulse.
+      viz.onBeat(1, 0, 0, 16, 1000);
+      viz.renderBackground(1200);
+      assert.equal(bgFake.state.uploadedUniforms.get('u_beatPulse'), 0);
+
+      // Paused pickup beat 0 followed by setPlaying(true) stays at 0 (never
+      // pulses on non-downbeat beats).
+      viz.onBeat(0, 0, 0, 16, 1500);
+      viz.setPlaying(true);
+      viz.onBeat(0, 0, 0, 16, 2000);
+      viz.renderBackground(2100);
+      assert.equal(bgFake.state.uploadedUniforms.get('u_beatPulse'), 0);
+
+      // Playing downbeat beat 1 starts a smooth bar breath strictly <= 0.42.
+      viz.onBeat(1, 0, 1, 16, 3000);
+      const samples = [];
+      for (let t = 3050; t <= 4950; t += 100) {
+        viz.renderBackground(t);
+        samples.push(bgFake.state.uploadedUniforms.get('u_beatPulse'));
+      }
+      const peak = Math.max(...samples);
+      assert.ok(peak > 0.05 && peak <= 0.42);
+      assert.ok(samples[samples.length - 1] < peak);
+
+      // Non-downbeat beat 2 mid-bar must NOT reset or spike above 0.42.
+      viz.onBeat(2, 0, 2, 16, 3500);
+      viz.renderBackground(3550);
+      const midVal = bgFake.state.uploadedUniforms.get('u_beatPulse');
+      assert.ok(midVal >= 0 && midVal <= 0.42);
+
+      // Non-allocating unavailability check stays false when WebGL2 works.
+      assert.equal(viz.isWebGL2KnownUnavailable(), false);
     });

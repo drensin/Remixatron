@@ -78,6 +78,18 @@ struct ReanalyzeTrackRequest {
     source_url: Option<String>,
 }
 
+#[derive(Deserialize, Default)]
+struct GenerateShaderRequest {
+    #[serde(default)]
+    force: bool,
+    #[serde(default)]
+    prefetch: bool,
+    #[serde(default)]
+    repair_index: Option<usize>,
+    #[serde(default)]
+    repair_error: Option<String>,
+}
+
 #[derive(Serialize)]
 struct LibraryListResponse {
     enabled: bool,
@@ -99,6 +111,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/api/tracks/:track_id/reanalyze",
             post(handle_reanalyze_track),
         )
+        .route("/api/tracks/:track_id/shader", post(handle_generate_shader))
         .route("/api/favorites", post(handle_upsert_favorite))
         .route("/api/favorites/:track_id", delete(handle_delete_favorite))
         .route("/api/jobs/:job_id", delete(handle_cancel_job))
@@ -553,6 +566,45 @@ async fn handle_reanalyze_track(
         _ => None,
     };
     submit_response(state.jobs.submit_reanalyze(track_id, validated_url).await)
+}
+
+/// `POST /api/tracks/:track_id/shader` - returns a cached custom WebGL2 shader
+/// immediately or generates/repairs one via Gemini and persists `shader.json`.
+async fn handle_generate_shader(
+    State(state): State<Arc<AppState>>,
+    AxumPath(track_id): AxumPath<String>,
+    payload: Result<Json<GenerateShaderRequest>, JsonRejection>,
+) -> Response {
+    if !is_valid_track_id(&track_id) {
+        return err_response(
+            StatusCode::BAD_REQUEST,
+            "INVALID_TRACK_ID",
+            "Track ID must be a 64-character lowercase hex SHA-256.",
+        );
+    }
+    let Json(req) = match payload {
+        Ok(p) => p,
+        Err(rej) => return json_rejection_response(rej),
+    };
+    match state
+        .jobs
+        .generate_or_load_shader(
+            track_id,
+            req.force,
+            req.prefetch,
+            req.repair_index,
+            req.repair_error,
+        )
+        .await
+    {
+        Ok(doc) => (
+            StatusCode::OK,
+            [(CACHE_CONTROL, HeaderValue::from_static("no-store"))],
+            Json(doc),
+        )
+            .into_response(),
+        Err((status, body)) => (status, Json(body)).into_response(),
+    }
 }
 
 /// `GET /api/jobs/:job_id` - returns live JSON progress, metadata, and final

@@ -3,15 +3,17 @@
 //!
 //! Authenticates via the `x-goog-api-key` header (never query parameters),
 //! skips any `part.thought == true` parts, redacts the API key before slicing
-//! error bodies, and retries once on transient HTTP 429/503 or malformed JSON.
+//! error bodies, and retries once internally on transient HTTP 429/5xx or
+//! network errors.
 
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::beat_tracker::bars::BarEntry;
@@ -20,7 +22,7 @@ use crate::gemini::{
 };
 
 const GEMINI_REST_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
-const GEMINI_REST_TIMEOUT: Duration = Duration::from_secs(180);
+const GEMINI_REST_SECTION_TIMEOUT: Duration = Duration::from_secs(180);
 
 #[derive(Debug, Deserialize)]
 struct RestPayload {
@@ -54,7 +56,7 @@ struct SectionsEnvelope {
     sections: Vec<RawGeminiSection>,
 }
 
-/// Redacts `api_key` and any `key=` query parameter from error messages.
+/// Redacts `api_key` from error messages before any truncation or logging.
 pub fn redact_api_key(message: &str, api_key: &str) -> String {
     let mut out = message.to_string();
     let trimmed = api_key.trim();
@@ -64,47 +66,57 @@ pub fn redact_api_key(message: &str, api_key: &str) -> String {
     out
 }
 
-/// Calls Gemini REST `generateContent` using `api_key` and returns raw
-/// sections alongside the concrete `modelVersion` reported by the API.
+/// Calls Gemini REST `generateContent` with a structured OpenAPI
+/// `responseSchema` and optional inline audio attachment, returning the parsed
+/// payload `T` plus the concrete `modelVersion` reported by the API.
+///
+/// Retries internally up to once ONLY on transient transport/HTTP (`429`/`5xx`)
+/// failures; malformed JSON (`GEMINI_INVALID_OUTPUT`) returns immediately so
+/// the caller controls the single outer schema-retry budget cleanly.
 #[allow(clippy::too_many_arguments)]
-pub async fn run_rest_section_mapper(
+pub async fn run_rest_structured<T: DeserializeOwned>(
     api_key: &str,
     model: &str,
     thinking_level: &str,
-    audio_bytes: &[u8],
-    mime_type: &str,
-    bars: &[BarEntry],
-    duration_sec: f64,
+    prompt: &str,
+    response_schema: Value,
+    audio: Option<(&[u8], &str)>,
+    temperature: f32,
+    max_output_tokens: Option<u32>,
+    timeout: Duration,
     cancel: &CancellationToken,
-) -> Result<(Vec<RawGeminiSection>, String)> {
+) -> Result<(T, String)> {
     let client = reqwest::Client::builder()
-        .timeout(GEMINI_REST_TIMEOUT)
+        .timeout(timeout)
         .build()
         .context("Failed to initialize HTTP client")?;
 
-    let prompt = build_backing_bed_prompt(bars, duration_sec);
-    let audio_b64 = BASE64.encode(audio_bytes);
-    let endpoint = format!("{GEMINI_REST_BASE}/{model}:generateContent");
-    let body = json!({
-        "contents": [{
-            "parts": [
-                { "text": prompt },
-                {
-                    "inline_data": {
-                        "mime_type": mime_type,
-                        "data": audio_b64
-                    }
-                }
-            ]
-        }],
-        "generationConfig": {
-            "responseMimeType": "application/json",
-            "responseSchema": rest_sections_openapi_schema(),
-            "temperature": 0,
-            "thinkingConfig": {
-                "thinkingLevel": thinking_level
+    let mut parts = vec![json!({ "text": prompt })];
+    if let Some((audio_bytes, mime_type)) = audio {
+        let audio_b64 = BASE64.encode(audio_bytes);
+        parts.push(json!({
+            "inline_data": {
+                "mime_type": mime_type,
+                "data": audio_b64
             }
+        }));
+    }
+
+    let endpoint = format!("{GEMINI_REST_BASE}/{model}:generateContent");
+    let mut gen_cfg = json!({
+        "responseMimeType": "application/json",
+        "responseSchema": response_schema,
+        "temperature": temperature,
+        "thinkingConfig": {
+            "thinkingLevel": thinking_level
         }
+    });
+    if let Some(tokens) = max_output_tokens {
+        gen_cfg["maxOutputTokens"] = json!(tokens);
+    }
+    let body = json!({
+        "contents": [{ "parts": parts }],
+        "generationConfig": gen_cfg
     });
 
     let mut last_err = None;
@@ -177,20 +189,12 @@ pub async fn run_rest_section_mapper(
             }
             parsed = resp.json::<RestPayload>() => parsed,
         };
-        let payload = match payload_res {
-            Ok(p) => p,
-            Err(e) => {
-                last_err = Some(anyhow!(
-                    "GEMINI_INVALID_OUTPUT: Invalid JSON response: {}",
-                    redact_api_key(&e.to_string(), api_key)
-                ));
-                if attempt == 0 {
-                    sleep_or_cancel(Duration::from_secs(1), cancel).await?;
-                    continue;
-                }
-                break;
-            }
-        };
+        let payload = payload_res.map_err(|e| {
+            anyhow!(
+                "GEMINI_INVALID_OUTPUT: Invalid JSON response: {}",
+                redact_api_key(&e.to_string(), api_key)
+            )
+        })?;
 
         // Skip any leading thought parts (`thought: true`) before the JSON text.
         let text = payload
@@ -206,31 +210,52 @@ pub async fn run_rest_section_mapper(
             .unwrap_or("");
 
         let cleaned = strip_markdown_fences(text);
-        match serde_json::from_str::<SectionsEnvelope>(cleaned) {
-            Ok(env) if !env.sections.is_empty() => {
-                let version = payload
-                    .model_version
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| model.to_string());
-                return Ok((env.sections, version));
-            }
-            Ok(_) => {
-                last_err = Some(anyhow!(
-                    "GEMINI_INVALID_OUTPUT: Gemini returned an empty sections list."
-                ));
-            }
-            Err(e) => {
-                last_err = Some(anyhow!(
-                    "GEMINI_INVALID_OUTPUT: Failed to parse Gemini JSON payload: {e}"
-                ));
-            }
-        }
-        if attempt == 0 {
-            sleep_or_cancel(Duration::from_secs(1), cancel).await?;
-        }
+        let parsed = serde_json::from_str::<T>(cleaned).map_err(|e| {
+            anyhow!("GEMINI_INVALID_OUTPUT: Failed to parse Gemini JSON payload: {e}")
+        })?;
+        let version = payload
+            .model_version
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| model.to_string());
+        return Ok((parsed, version));
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow!("GEMINI_API_ERROR: Gemini section analysis failed")))
+    Err(last_err.unwrap_or_else(|| anyhow!("GEMINI_API_ERROR: Gemini API request failed")))
+}
+
+/// Calls Gemini REST `generateContent` using `api_key` and returns raw
+/// sections alongside the concrete `modelVersion` reported by the API.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_rest_section_mapper(
+    api_key: &str,
+    model: &str,
+    thinking_level: &str,
+    audio_bytes: &[u8],
+    mime_type: &str,
+    bars: &[BarEntry],
+    duration_sec: f64,
+    cancel: &CancellationToken,
+) -> Result<(Vec<RawGeminiSection>, String)> {
+    let prompt = build_backing_bed_prompt(bars, duration_sec);
+    let (env, version): (SectionsEnvelope, String) = run_rest_structured(
+        api_key,
+        model,
+        thinking_level,
+        &prompt,
+        rest_sections_openapi_schema(),
+        Some((audio_bytes, mime_type)),
+        0.0,
+        None,
+        GEMINI_REST_SECTION_TIMEOUT,
+        cancel,
+    )
+    .await?;
+    if env.sections.is_empty() {
+        return Err(anyhow!(
+            "GEMINI_INVALID_OUTPUT: Gemini returned an empty sections list."
+        ));
+    }
+    Ok((env.sections, version))
 }
 
 /// Sleeps for `dur` between retry attempts, aborting immediately if `cancel`

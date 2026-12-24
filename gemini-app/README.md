@@ -24,7 +24,7 @@ Remixatron V4 solves that by pairing two tools that play to their strengths. A f
 - **Steer the remix live -** Tap or click anywhere around the glowing ring to jump to another part of the song on the beat, press `J` for an instant jump, or switch between **Loose** and **Strict** remix styles without stopping the music.
 - **Keep your favorites close -** Save favorite tracks for quick replay. Beat and section maps are cached on disk after the first analysis, so returning to a song takes seconds instead of re-analyzing it from scratch.
 - **Respect your storage and copyright -** Audio downloaded from web links is never saved permanently on disk. Remixatron keeps the beat and section map, discards the temporary audio right after playback, and fetches fresh audio the next time you play that link.
-- **Ambient visuals that stay out of the way -** Watch the song unfold as a glowing circular ring with an inner waveform, a subtle web of every possible jump path, a live section label, and optional **Fog**, **Mist**, or **Lava Lamp** backgrounds.
+- **Ambient visuals that stay out of the way -** Watch the song unfold as a glowing circular ring with an inner waveform, a subtle web of every possible jump path, a live section label, and optional **Fog**, **Mist**, **Lava Lamp**, or Gemini-authored **AI Visual** backgrounds (three custom WebGL2 presets per song).
 
 ## Quick start
 

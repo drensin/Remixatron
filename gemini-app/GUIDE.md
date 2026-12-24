@@ -162,11 +162,11 @@ The pill-shaped bar at the bottom of the screen gives you playback and visual co
 
 ### Settings popover
 
-![Settings popover with Fog background active](docs/images/settings-popover.png)
+![Settings popover with AI Visual background active](docs/images/settings-popover.png)
 
 All three playback and visual settings take effect immediately without stopping the music and are saved **per song** in your browser's `localStorage` (never on the server, so each listener and device keeps its own per-song tweaks and settings from one song never carry over to the next):
 
-- **Background -** Pick **None** (default - pure black, lowest battery use), **Fog** (slow-drifting audio-reactive color clouds), **Mist** (soft blooming bursts on each beat), or **Lava Lamp** (glowing buoyant orbs spawned every four beats).
+- **Background -** Pick **None** (default - pure black, lowest battery use), **Fog** (slow-drifting audio-reactive color clouds), **Mist** (soft blooming bursts on each beat), **Lava Lamp** (glowing buoyant orbs spawned every four beats), or **AI Visual** (a set of 3 contrasting custom WebGL2 shaders written by Gemini specifically for the song's tempo, mood, and sections, breathing gently on bar downbeats so fast songs never strobe). Shortly after you start playing a song, Remixatron quietly pre-generates its 3 presets in the background so they are ready when you switch to **AI Visual**; if you click **AI Visual** before generation finishes, Fog plays smoothly behind the ring until the set arrives. When **AI Visual** is selected, numbered preset pills (**1**, **2**, **3**), the active visual's creative theme name, and a **New Set** button appear right underneath so you can flip looks instantly or roll 3 fresh options at any time. Your chosen preset is remembered per song in your browser.
 - **Remix Style -** **Loose** (default) allows matching-section jumps, 4-bar groove loops inside instrumental vamps, and clean section-end transitions so the song weaves freely between parts. **Strict** restricts jumps to exact twin beats between matching musical sections (for example, Beat 13 of Verse 1 jumping only to Beat 14 of Verse 2).
 - **Remix Variety -** Controls how long Remixatron stays in one stretch before jumping: **Infrequent** plays longer phrases, **Balanced** (default) mixes medium phrases, and **Often** jumps frequently for a livelier remix.
 - **Song Map (`Re-analyze with Gemini`) -** Shows which Gemini model mapped the current track and lets you re-run Gemini section mapping on demand while the current remix keeps playing uninterrupted. Because BeatThis's beat grid is reused from cache, the server only re-runs Gemini and hot-swaps the updated section map and jump arcs as soon as it finishes.
@@ -188,7 +188,7 @@ Because the server listens on `0.0.0.0:3030` by default, any device on your home
 
 Remixatron fingerprints every song by a SHA-256 hash of its audio bytes. That keeps caching predictable and fast:
 
-- **Local uploads and Music Library tracks -** Both the analyzed beat/section map (`analysis.json`) and the browser-ready audio file are cached on disk up to `--max-cache-gb` (default 10 GiB). When the cache fills up, the least recently played non-favorite tracks are removed automatically.
+- **Local uploads and Music Library tracks -** Both the analyzed beat/section map (`analysis.json`), any generated **AI Visual** (`shader.json`), and the browser-ready audio file are cached on disk up to `--max-cache-gb` (default 10 GiB). When the cache fills up, the least recently played non-favorite tracks are removed automatically.
 - **Favorites are pinned -** Any track you mark with the heart icon is protected from automatic cache cleanup.
 - **Web links stay ephemeral -** When you paste a YouTube or other web URL, Remixatron saves the beat/section map and cover art, but it never stores the downloaded audio permanently. The temporary audio file lives only long enough for your browser to download it (deleted automatically after 2 minutes and on server shutdown). When you replay a URL Favorite later, Remixatron grabs fresh audio in a few seconds and reuses your saved beat and section map without calling Gemini again.
 

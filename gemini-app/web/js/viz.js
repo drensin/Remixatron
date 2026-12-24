@@ -190,7 +190,8 @@ export class InfiniteJukeboxViz {
    *   bgShaderCanvas: (?HTMLCanvasElement|undefined),
    *   createCanvas: ((function(): !HTMLCanvasElement)|undefined),
    *   onBeatClick: ((function(number): void)|undefined),
-   *   canInteract: ((function(): boolean)|undefined)
+   *   canInteract: ((function(): boolean)|undefined),
+   *   onCustomContextLoss: ((function(): void)|undefined)
    * }=} optConfig Optional DOM canvas references and interaction callbacks.
    */
   constructor(jukeboxCanvas, optConfig = {}) {
@@ -236,6 +237,9 @@ export class InfiniteJukeboxViz {
 
     /** @private @const {function(): boolean} */
     this.canInteract_ = optConfig.canInteract || (() => true);
+
+    /** @private @const {function(): void} */
+    this.onCustomContextLoss_ = optConfig.onCustomContextLoss || (() => {});
 
     /** @private {!Array<!Object>} */
     this.beats_ = [];
@@ -300,6 +304,18 @@ export class InfiniteJukeboxViz {
     /** @private {number} */
     this.lastBeatAtMs_ = 0;
 
+    /** @private {number} Timestamp of most recent bar downbeat (Beat 1). */
+    this.lastDownbeatAtMs_ = 0;
+
+    /** @private {number} Active bar length in seconds for smooth breathing. */
+    this.currentBarDuration_ = 2.0;
+
+    /** @private {number} Smoothed bar-downbeat breath in [0.0, 0.42]. */
+    this.smoothedBeatPulse_ = 0.0;
+
+    /** @private {boolean} Whether loaded beats include explicit downbeats. */
+    this.hasAnyDownbeats_ = false;
+
     /** @private {number} */
     this.currentBeatStart_ = 0;
 
@@ -332,7 +348,7 @@ export class InfiniteJukeboxViz {
      */
     this.cachedSectionPill_ = null;
 
-    /** @private {'none'|'fog'|'mist'|'lava'} */
+    /** @private {'none'|'fog'|'mist'|'lava'|'custom'} */
     this.vizMode_ = 'none';
 
     /** @private {number} */
@@ -404,12 +420,12 @@ export class InfiniteJukeboxViz {
 
   /**
    * Switches the active background effect (`'none'`, `'fog'`, `'mist'`,
-   * `'lava'`).
+   * `'lava'`, `'custom'`).
    *
-   * @param {'none'|'fog'|'mist'|'lava'} mode Selected background mode.
+   * @param {'none'|'fog'|'mist'|'lava'|'custom'} mode Selected background mode.
    */
   setVizMode(mode) {
-    const valid = ['none', 'fog', 'mist', 'lava'];
+    const valid = ['none', 'fog', 'mist', 'lava', 'custom'];
     this.vizMode_ = valid.includes(mode) ? mode : 'none';
     this.lastMistFrameMs_ = 0;
     this.lastLavaFrameMs_ = 0;
@@ -434,17 +450,83 @@ export class InfiniteJukeboxViz {
     }
 
     if (this.bgShaderCanvas_) {
-      const showFog = this.vizMode_ === 'fog';
-      this.bgShaderCanvas_.style.display = showFog ? 'block' : 'none';
-      if (showFog) {
+      const showShader = this.vizMode_ === 'fog' || this.vizMode_ === 'custom';
+      this.bgShaderCanvas_.style.display = showShader ? 'block' : 'none';
+      if (showShader) {
         const shader = this.ensureMoodShader_();
         if (shader) {
+          shader.setMode(this.vizMode_ === 'custom' ? 'custom' : 'fog');
           shader.resize(this.width_, this.height_, BG_DPR);
           this.lastFogFrameMs_ = performance.now();
           this.renderFogFrame_(this.lastFogFrameMs_);
         }
+      } else {
+        this.lastFogFrameMs_ = 0;
       }
     }
+  }
+
+  /**
+   * Returns true when WebGL2 is available and not currently lost (initializing
+   * `MoodShader` lazily if needed so callers can pre-flight before AI calls).
+   *
+   * @return {boolean} Whether WebGL2 custom shaders can compile and draw.
+   */
+  hasWebGL2() {
+    const shader = this.ensureMoodShader_();
+    return Boolean(shader && shader.hasWebGL2());
+  }
+
+  /**
+   * Returns true if `MoodShader` was already initialized earlier in this
+   * session and WebGL2 was unavailable or lost (never allocates a context).
+   *
+   * @return {boolean} True when WebGL2 is already known unavailable.
+   */
+  isWebGL2KnownUnavailable() {
+    return Boolean(
+        this.moodShaderInitTried_ &&
+        (!this.moodShader_ || !this.moodShader_.hasWebGL2()));
+  }
+
+  /**
+   * Compiles and activates a custom per-song GLSL shader body on `#bg-shader`.
+   *
+   * @param {string} glslBody Validated `renderScene(vec2 uv)` body.
+   * @return {{ok: boolean, reason: ?string, error: ?string}} Compile outcome.
+   */
+  setCustomShader(glslBody) {
+    const shader = this.ensureMoodShader_();
+    if (!shader) {
+      return {ok: false, reason: 'webgl_unavailable', error: null};
+    }
+    const res = shader.setCustomShader(glslBody);
+    if (res.ok && this.vizMode_ === 'custom') {
+      shader.setMode('custom');
+      this.lastFogFrameMs_ = performance.now();
+      this.renderFogFrame_(this.lastFogFrameMs_);
+    }
+    return res;
+  }
+
+  /**
+   * Clears any compiled custom per-song WebGL2 shader without allocating a
+   * WebGL2 context if `MoodShader` has not been initialized yet.
+   */
+  clearCustomShader() {
+    if (this.moodShader_) {
+      this.moodShader_.clearCustomShader();
+    }
+  }
+
+  /**
+   * Returns true if a compiled custom WebGL2 shader is currently loaded
+   * (never allocates a WebGL2 context lazily).
+   *
+   * @return {boolean} Whether a custom shader program is resident.
+   */
+  hasCustomShader() {
+    return Boolean(this.moodShader_ && this.moodShader_.hasCustomShader());
   }
 
   /**
@@ -458,6 +540,16 @@ export class InfiniteJukeboxViz {
     if (next !== this.isPlaying_) {
       this.isPlaying_ = next;
       this.overlayDirty_ = true;
+      if (next && this.lastDownbeatAtMs_ === 0 &&
+          this.activeBeatIndex_ >= 0 &&
+          this.activeBeatIndex_ < this.beats_.length) {
+        const beat = this.beats_[this.activeBeatIndex_];
+        const isDownbeat = Boolean(beat.isDownbeat) ||
+            (!this.hasAnyDownbeats_ && this.activeBeatIndex_ % 4 === 0);
+        if (isDownbeat) {
+          this.lastDownbeatAtMs_ = performance.now();
+        }
+      }
     }
   }
 
@@ -488,6 +580,7 @@ export class InfiniteJukeboxViz {
   setData(payload, optWaveform = undefined) {
     this.beats_ = Array.isArray(payload.beats) ? payload.beats : [];
     this.segments_ = Array.isArray(payload.segments) ? payload.segments : [];
+    this.hasAnyDownbeats_ = this.beats_.some((b) => Boolean(b.isDownbeat));
     this.duration_ = Number(payload.duration) || 0;
     if (this.duration_ <= 0 && this.beats_.length > 0) {
       const last = this.beats_[this.beats_.length - 1];
@@ -539,12 +632,19 @@ export class InfiniteJukeboxViz {
     this.activeSegmentIndex_ = -1;
     this.currentSeqPos_ = 0;
     this.currentSeqLen_ = 0;
+    this.lastBeatAtMs_ = 0;
+    this.lastDownbeatAtMs_ = 0;
+    this.currentBarDuration_ = 2.0;
+    this.smoothedBeatPulse_ = 0.0;
+    this.hasAnyDownbeats_ = false;
+    this.fogNovelty_ = 0.0;
     this.blobs_ = [];
     this.jumpFlashes_ = [];
     this.jukeboxDirty_ = false;
     this.overlayDirty_ = false;
     this.lavaHasDrawn_ = false;
     this.isPlaying_ = false;
+    this.clearCustomShader();
 
     if (this.jukeboxCtx_) {
       this.jukeboxCtx_.clearRect(0, 0, this.width_, this.height_);
@@ -644,12 +744,16 @@ export class InfiniteJukeboxViz {
    * @param {number} segmentIndex Newly active section index.
    * @param {number} seqPos Audible beat offset within current remix phrase.
    * @param {number} seqLen Audible target phrase length in beats.
+   * @param {number=} optNowMs Optional timestamp override for deterministic
+   *     tests (defaults to `performance.now()`).
    */
-  onBeat(beatIndex, segmentIndex, seqPos, seqLen) {
+  onBeat(
+      beatIndex, segmentIndex, seqPos, seqLen, optNowMs = performance.now()) {
+    const nowMs = Number.isFinite(optNowMs) ? optNowMs : performance.now();
     this.activeBeatIndex_ = beatIndex;
     this.currentSeqPos_ = Math.max(0, Number(seqPos) || 0);
     this.currentSeqLen_ = Math.max(0, Number(seqLen) || 0);
-    this.lastBeatAtMs_ = performance.now();
+    this.lastBeatAtMs_ = nowMs;
     this.overlayDirty_ = true;
 
     if (segmentIndex !== this.activeSegmentIndex_) {
@@ -665,6 +769,29 @@ export class InfiniteJukeboxViz {
     const beat = this.beats_[beatIndex];
     this.currentBeatStart_ = beat.start;
     this.currentBeatDuration_ = Math.max(0.05, beat.duration || 0.5);
+
+    // Trigger gentle bar-level breathing strictly on downbeats (Beat 1) while
+    // actively playing so high-BPM tracks never flash on every beat.
+    const isDownbeat = Boolean(beat.isDownbeat) ||
+        (!this.hasAnyDownbeats_ && beatIndex % 4 === 0);
+    if (this.isPlaying_ && isDownbeat) {
+      this.lastDownbeatAtMs_ = nowMs;
+      let barDur = this.currentBeatDuration_ * 4;
+      const scanLimit = Math.min(this.beats_.length, beatIndex + 9);
+      for (let j = beatIndex + 1; j < scanLimit; j++) {
+        const cand = this.beats_[j];
+        const candDown = Boolean(cand.isDownbeat) ||
+            (!this.hasAnyDownbeats_ && j % 4 === 0);
+        if (candDown) {
+          const rawDur = cand.start - beat.start;
+          if (Number.isFinite(rawDur) && rawDur > 0) {
+            barDur = rawDur;
+          }
+          break;
+        }
+      }
+      this.currentBarDuration_ = Math.max(0.8, Math.min(4.0, barDur));
+    }
 
     if (this.isPlaying_ && this.vizMode_ === 'lava') {
       this.lavaBeatCounter_ += 1;
@@ -760,7 +887,7 @@ export class InfiniteJukeboxViz {
       return;
     }
 
-    if (this.vizMode_ === 'fog') {
+    if (this.vizMode_ === 'fog' || this.vizMode_ === 'custom') {
       const shader = this.ensureMoodShader_();
       if (shader && nowMs - this.lastFogFrameMs_ >= BG_FRAME_INTERVAL_MS) {
         this.lastFogFrameMs_ = nowMs;
@@ -801,7 +928,9 @@ export class InfiniteJukeboxViz {
       return this.moodShader_;
     }
     this.moodShaderInitTried_ = true;
-    const shader = new MoodShader(this.bgShaderCanvas_);
+    const shader = new MoodShader(this.bgShaderCanvas_, {
+      onCustomContextLoss: this.onCustomContextLoss_,
+    });
     if (shader.initWebGL()) {
       shader.resize(this.width_, this.height_, BG_DPR);
       this.moodShader_ = shader;
@@ -1313,6 +1442,7 @@ export class InfiniteJukeboxViz {
           }
         }
         flash.startedMs = nowMs;
+        this.fogNovelty_ = 1.0;
       }
 
       const age = nowMs - flash.startedMs;
@@ -1621,16 +1751,31 @@ export class InfiniteJukeboxViz {
           this.currentMoodColor_[i] * smoothing + tc * (1 - smoothing);
     }
 
-    // Smoothly decay the section-transition novelty pulse (~0.8s tail) so
-    // section switches produce a visible atmospheric swell.
+    // Smoothly decay the section-transition / jump novelty pulse (~0.8s tail)
+    // so section switches and remix jumps produce a visible swell/shockwave.
     this.fogNovelty_ = Math.max(novelty, this.fogNovelty_ * 0.90);
+
+    // Gentle bar-downbeat breathing wave in [0.0, 0.42] smoothed by EMA so
+    // custom AI shaders glide calmly with the bar groove and never strobe.
+    const barProgress = (this.isPlaying_ && this.lastDownbeatAtMs_ > 0) ?
+        Math.min(
+            1,
+            Math.max(0, (now - this.lastDownbeatAtMs_) / 1000) /
+                this.currentBarDuration_) :
+        1.0;
+    const targetPulse = (this.isPlaying_ && barProgress < 1) ?
+        Math.sin(Math.PI * Math.pow(barProgress, 0.7)) * 0.42 :
+        0.0;
+    this.smoothedBeatPulse_ =
+        this.smoothedBeatPulse_ * 0.85 + targetPulse * 0.15;
 
     this.moodShader_.render(
         now / 1000,
         this.smoothedEnergy_,
         this.smoothedCentroid_,
         this.currentMoodColor_,
-        this.fogNovelty_);
+        this.fogNovelty_,
+        this.smoothedBeatPulse_);
   }
 
   /**

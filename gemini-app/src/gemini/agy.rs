@@ -1,16 +1,19 @@
-//! Headless `agy` CLI section mapper with per-job directory confinement.
+//! Headless `agy` CLI structured-JSON runner with per-job directory isolation.
 //!
-//! Spawns `agy` inside a dedicated empty `TempDir` containing only a
-//! read-only (`0o444`) copy of the listening audio file and `schema.json`,
-//! passing `--add-dir <temp_dir>` and `--json-schema` so `agy` can read only
-//! that single track and never touches user files or cached audio.
+//! Spawns `agy` inside a dedicated empty `TempDir` containing only a read-only
+//! (`0o444`) `schema.json` (plus a read-only copy of the listening audio file
+//! when running multimodal section mapping). Text-only runs (such as custom
+//! GLSL shader generation) pass `--sandbox` and omit `--add-dir` so `agy` has
+//! zero external workspace access.
 
 use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -20,14 +23,39 @@ use crate::gemini::{
     agy_sections_json_schema, build_backing_bed_prompt, strip_markdown_fences, RawGeminiSection,
 };
 
-/// Outer Rust timeout wrapping `agy`'s internal 180s `--print-timeout`.
-const AGY_OUTER_TIMEOUT: Duration = Duration::from_secs(200);
+/// Outer Rust timeout wrapping `agy`'s internal 180s `--print-timeout` for
+/// multimodal audio section mapping.
+const AGY_SECTION_OUTER_TIMEOUT: Duration = Duration::from_secs(200);
+
+/// Internal `agy` `--print-timeout` flag value for section mapping.
+const AGY_SECTION_PRINT_TIMEOUT: &str = "180s";
+
+/// Minimal environment allowlist preserved for `agy` authentication (never
+/// leaking `GEMINI_API_KEY` or unrelated host secrets into `agy`).
+const AGY_ENV_ALLOWLIST: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "LC_ALL",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+];
 
 #[derive(Debug, Deserialize)]
 struct SectionsEnvelope {
     sections: Vec<RawGeminiSection>,
 }
 
+/// Top-level JSON envelope emitted by `agy --output-format json`.
+///
+/// `structured_output` is kept as `Option<Value>` so `status != "SUCCESS"`
+/// error payloads are classified before attempting target schema decoding.
 #[derive(Debug, Deserialize)]
 struct AgyOutputEnvelope {
     #[serde(default)]
@@ -35,100 +63,81 @@ struct AgyOutputEnvelope {
     #[serde(default)]
     response: String,
     #[serde(default)]
-    structured_output: Option<SectionsEnvelope>,
+    structured_output: Option<Value>,
 }
 
-/// Runs headless `agy` on `listen_path` using `model` and returns the parsed
-/// raw section list plus the model string used. Retries once if `agy` returns
-/// malformed JSON.
-#[allow(clippy::too_many_arguments)]
-pub async fn run_agy_section_mapper(
-    agy_binary: &Path,
-    model: &str,
-    listen_path: &Path,
-    listen_ext: &str,
-    bars: &[BarEntry],
-    duration_sec: f64,
-    tmp_root: &Path,
-    cancel: &CancellationToken,
-) -> Result<(Vec<RawGeminiSection>, String)> {
-    run_agy_once(
-        agy_binary,
-        model,
-        listen_path,
-        listen_ext,
-        bars,
-        duration_sec,
-        tmp_root,
-        cancel,
-    )
-    .await
+/// Optional read-only audio attachment passed to `run_agy_structured`.
+pub struct AgyAudioAttachment<'a> {
+    /// Path to the compact listening audio file.
+    pub path: &'a Path,
+    /// Lowercase extension (`"mp3"`, `"m4a"`, `"ogg"`, `"wav"`, `"flac"`).
+    pub ext: &'a str,
 }
 
-/// Executes a single isolated headless `agy` CLI invocation inside a fresh
-/// temporary directory containing only read-only copies of the audio and JSON
-/// schema.
+/// Executes a single isolated headless `agy` CLI call and deserializes its
+/// structured JSON output into `T`.
+///
+/// When `audio` is `Some`, stages a `0o444` copy inside a fresh `TempDir` and
+/// passes `--add-dir <temp_dir>` so `agy` can read only that single file. When
+/// `audio` is `None`, passes `--sandbox` and omits `--add-dir` for strict
+/// text-only confinement.
 #[allow(clippy::too_many_arguments)]
-async fn run_agy_once(
+pub async fn run_agy_structured<T: DeserializeOwned>(
     agy_binary: &Path,
     model: &str,
-    listen_path: &Path,
-    listen_ext: &str,
-    bars: &[BarEntry],
-    duration_sec: f64,
+    prompt_body: &str,
+    schema: &Value,
+    audio: Option<AgyAudioAttachment<'_>>,
+    print_timeout: &str,
+    outer_timeout: Duration,
     tmp_root: &Path,
     cancel: &CancellationToken,
-) -> Result<(Vec<RawGeminiSection>, String)> {
-    // Isolate agy inside a brand-new empty directory under `<data_dir>/tmp`
-    // containing only a read-only copy of the listening audio and schema.
+) -> Result<(T, String)> {
     let temp_dir =
         tempfile::tempdir_in(tmp_root).context("Failed to create agy isolation directory")?;
-    let safe_ext = match listen_ext {
-        "mp3" | "m4a" | "ogg" | "wav" | "flac" => listen_ext,
-        _ => "mp3",
-    };
-    let isolated_audio = temp_dir.path().join(format!("listening.{safe_ext}"));
     let schema_path = temp_dir.path().join("schema.json");
-
-    tokio::fs::copy(listen_path, &isolated_audio)
-        .await
-        .context("Failed to copy listening audio into agy temp dir")?;
-    let schema_bytes = serde_json::to_vec_pretty(&agy_sections_json_schema())?;
+    let schema_bytes = serde_json::to_vec_pretty(schema)?;
     tokio::fs::write(&schema_path, schema_bytes).await?;
+
+    let mut isolated_audio_path = None;
+    if let Some(att) = audio {
+        let safe_ext = match att.ext {
+            "mp3" | "m4a" | "ogg" | "wav" | "flac" => att.ext,
+            _ => "mp3",
+        };
+        let dest = temp_dir.path().join(format!("listening.{safe_ext}"));
+        tokio::fs::copy(att.path, &dest)
+            .await
+            .context("Failed to copy listening audio into agy temp dir")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o444));
+        }
+        isolated_audio_path = Some(dest);
+    }
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&isolated_audio, fs::Permissions::from_mode(0o444));
         let _ = fs::set_permissions(&schema_path, fs::Permissions::from_mode(0o444));
     }
 
-    let base_prompt = build_backing_bed_prompt(bars, duration_sec);
-    let prompt = format!(
-        "First, call read_file on {} to listen to the full audio track. \
+    let prompt = match &isolated_audio_path {
+        Some(audio_file) => format!(
+            "First, call read_file on {} to listen to the full audio track. \
 Do not run shell commands or search files; only read that audio file and then output the JSON.\n\n{}",
-        isolated_audio.display(),
-        base_prompt
-    );
+            audio_file.display(),
+            prompt_body
+        ),
+        None => format!(
+            "Do not run shell commands, search files, or call any tools; output only the JSON.\n\n{prompt_body}"
+        ),
+    };
 
     let mut cmd = Command::new(agy_binary);
-    // Clean environment: preserve only the minimal user/path variables needed
-    // for agy authentication, never leaking GEMINI_API_KEY into agy.
     cmd.env_clear();
-    for var in [
-        "PATH",
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "TMPDIR",
-        "XDG_CONFIG_HOME",
-        "XDG_DATA_HOME",
-        "XDG_CACHE_HOME",
-        "LANG",
-        "LC_ALL",
-        "SSL_CERT_FILE",
-        "SSL_CERT_DIR",
-    ] {
+    for var in AGY_ENV_ALLOWLIST {
         if let Ok(val) = std::env::var(var) {
             cmd.env(var, val);
         }
@@ -143,47 +152,102 @@ Do not run shell commands or search files; only read that audio file and then ou
         .arg(&schema_path)
         .arg("--disable-slash-commands")
         .arg("--print-timeout")
-        .arg("180s")
-        .arg("--add-dir")
-        .arg(temp_dir.path())
-        .arg("-p")
-        .arg(&prompt);
+        .arg(print_timeout);
 
-    let capture = run_command_bounded(cmd, AGY_OUTER_TIMEOUT, cancel).await?;
+    if isolated_audio_path.is_some() {
+        cmd.arg("--add-dir").arg(temp_dir.path());
+    } else {
+        cmd.arg("--sandbox");
+    }
+
+    cmd.arg("-p").arg(&prompt);
+
+    let capture = run_command_bounded(cmd, outer_timeout, cancel).await?;
     if !capture.success {
         return Err(classify_agy_error(&capture.stderr, &capture.stdout));
     }
 
-    parse_agy_stdout(&capture.stdout).map(|sections| (sections, model.to_string()))
+    let parsed = parse_agy_structured_stdout::<T>(&capture.stdout)?;
+    Ok((parsed, model.to_string()))
 }
 
-/// Parses `agy --output-format json` stdout, verifying `status == "SUCCESS"`
-/// and extracting `structured_output.sections` (or falling back to JSON in
-/// `response`).
-pub fn parse_agy_stdout(stdout: &str) -> Result<Vec<RawGeminiSection>> {
+/// Runs headless `agy` on `listen_path` using `model` and returns the parsed
+/// raw section list plus the model string used.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_agy_section_mapper(
+    agy_binary: &Path,
+    model: &str,
+    listen_path: &Path,
+    listen_ext: &str,
+    bars: &[BarEntry],
+    duration_sec: f64,
+    tmp_root: &Path,
+    cancel: &CancellationToken,
+) -> Result<(Vec<RawGeminiSection>, String)> {
+    let prompt = build_backing_bed_prompt(bars, duration_sec);
+    let schema = agy_sections_json_schema();
+    let (env, model_used): (SectionsEnvelope, String) = run_agy_structured(
+        agy_binary,
+        model,
+        &prompt,
+        &schema,
+        Some(AgyAudioAttachment {
+            path: listen_path,
+            ext: listen_ext,
+        }),
+        AGY_SECTION_PRINT_TIMEOUT,
+        AGY_SECTION_OUTER_TIMEOUT,
+        tmp_root,
+        cancel,
+    )
+    .await?;
+    if env.sections.is_empty() {
+        return Err(anyhow!(
+            "GEMINI_INVALID_OUTPUT: agy returned an empty sections list."
+        ));
+    }
+    Ok((env.sections, model_used))
+}
+
+/// Parses `agy --output-format json` stdout into a generic structured output
+/// type `T`, checking `status == "SUCCESS"` before deserializing `T`.
+pub fn parse_agy_structured_stdout<T: DeserializeOwned>(stdout: &str) -> Result<T> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Err(anyhow!(
             "GEMINI_INVALID_OUTPUT: agy returned an empty stdout payload."
         ));
     }
+
     let envelope: AgyOutputEnvelope = match serde_json::from_str(trimmed) {
         Ok(env) => env,
         Err(first_err) => {
-            // Fall back to slicing from the first `{` to last `}` in case agy
-            // printed a leading warning or notice line on stdout.
-            let slice = trimmed.find('{').and_then(|s| {
-                trimmed
-                    .rfind('}')
-                    .filter(|&e| e > s)
-                    .map(|e| &trimmed[s..=e])
-            });
-            match slice.and_then(|s| serde_json::from_str(s).ok()) {
+            // Check trailing lines starting with `{` first (handles leading
+            // multi-line CLI warnings cleanly), then fall back to first `{`
+            // through last `}`.
+            let line_hit = trimmed
+                .lines()
+                .rev()
+                .map(str::trim)
+                .filter(|line| line.starts_with('{') && line.ends_with('}'))
+                .find_map(|line| serde_json::from_str::<AgyOutputEnvelope>(line).ok());
+            match line_hit {
                 Some(env) => env,
                 None => {
-                    return Err(anyhow!(
-                        "GEMINI_INVALID_OUTPUT: Failed to parse agy JSON: {first_err}"
-                    ));
+                    let slice = trimmed.find('{').and_then(|s| {
+                        trimmed
+                            .rfind('}')
+                            .filter(|&e| e > s)
+                            .map(|e| &trimmed[s..=e])
+                    });
+                    match slice.and_then(|s| serde_json::from_str::<AgyOutputEnvelope>(s).ok()) {
+                        Some(env) => env,
+                        None => {
+                            return Err(anyhow!(
+                                "GEMINI_INVALID_OUTPUT: Failed to parse agy JSON: {first_err}"
+                            ));
+                        }
+                    }
                 }
             }
         }
@@ -194,21 +258,28 @@ pub fn parse_agy_stdout(stdout: &str) -> Result<Vec<RawGeminiSection>> {
     }
 
     if let Some(structured) = envelope.structured_output {
-        if !structured.sections.is_empty() {
-            return Ok(structured.sections);
+        if let Ok(parsed) = serde_json::from_value::<T>(structured) {
+            return Ok(parsed);
         }
     }
 
     let cleaned = strip_markdown_fences(&envelope.response);
-    let parsed: SectionsEnvelope = serde_json::from_str(cleaned).map_err(|e| {
-        anyhow!("GEMINI_INVALID_OUTPUT: agy response did not contain valid sections JSON: {e}")
-    })?;
-    if parsed.sections.is_empty() {
+    serde_json::from_str::<T>(cleaned).map_err(|e| {
+        anyhow!("GEMINI_INVALID_OUTPUT: agy response did not contain valid JSON payload: {e}")
+    })
+}
+
+/// Parses `agy --output-format json` stdout, verifying `status == "SUCCESS"`
+/// and extracting `structured_output.sections` (or falling back to JSON in
+/// `response`). Kept public for integration tests.
+pub fn parse_agy_stdout(stdout: &str) -> Result<Vec<RawGeminiSection>> {
+    let env: SectionsEnvelope = parse_agy_structured_stdout(stdout)?;
+    if env.sections.is_empty() {
         return Err(anyhow!(
             "GEMINI_INVALID_OUTPUT: agy returned an empty sections list."
         ));
     }
-    Ok(parsed.sections)
+    Ok(env.sections)
 }
 
 /// Maps `agy` stderr/stdout diagnostics into user-facing error codes
@@ -229,6 +300,6 @@ fn classify_agy_error(stderr: &str, stdout: &str) -> anyhow::Error {
     } else if lower.contains("unknown model") || lower.contains("model not found") {
         anyhow!("MODEL_UNAVAILABLE: Configured agy model is unavailable. {snippet}")
     } else {
-        anyhow!("AGY_FAILED: agy section analysis failed: {snippet}")
+        anyhow!("AGY_FAILED: agy request failed: {snippet}")
     }
 }
