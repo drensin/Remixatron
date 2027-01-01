@@ -2445,8 +2445,9 @@ class RemixatronApp {
   }
 
   /**
-   * Hot-swaps a freshly re-mapped Gemini section analysis into the currently
-   * playing track without discarding decoded audio or stopping playback.
+   * Hot-swaps a freshly re-analyzed BeatThis + Gemini track analysis into the
+   * currently playing track without discarding decoded audio or stopping
+   * playback.
    *
    * @private
    * @param {!Object} analysis Fresh `AnalysisDocument` JSON from the server.
@@ -2472,11 +2473,17 @@ class RemixatronApp {
           skipDownbeatNormalization: true,
         });
 
+    // Recompute the ending fade-out horizon against the freshly tracked beats
+    // before rebuilding the jump graph so future Strict/Loose toggles also use
+    // the updated horizon.
+    const fadeHorizonSec = detectFadeOutTime(
+        snapped.beats, channelData, audioBuffer.sampleRate, durationSec);
+
     const graph = buildJumpGraph(
         snapped.beats,
         snapped.sections,
         durationSec,
-        track.fadeHorizonSec,
+        fadeHorizonSec,
         {
           strictBeatLock: this.remixStyle_ === 'strict',
           acousticFeatures: snapped.acousticFeatures,
@@ -2487,6 +2494,7 @@ class RemixatronApp {
     track.beats = snapped.beats;
     track.sections = snapped.sections;
     track.acousticFeatures = snapped.acousticFeatures;
+    track.fadeHorizonSec = fadeHorizonSec;
     track.loopGuardBeatIndex = graph.loopGuardBeatIndex;
     this.reanalyzeJustUpdated_ = true;
 
@@ -2528,21 +2536,23 @@ class RemixatronApp {
     if (isBusy) {
       label.textContent = 'Re-analyzing...';
       hint.textContent = this.reanalyzeStatusText_ ||
-          'Re-mapping song structure with Gemini...';
+          'Re-analyzing beats and sections...';
       return;
     }
 
-    label.textContent = 'Re-analyze with Gemini';
+    label.textContent = 'Re-analyze track';
     if (!track) {
-      hint.textContent = 'Load a track to inspect or refresh its section map.';
+      hint.textContent =
+          'Load a track to inspect or refresh its beat and section map.';
     } else if (this.reanalyzeJustUpdated_) {
       hint.textContent = track.modelUsed ?
           `Updated - mapped with ${track.modelUsed}` :
-          'Section map updated.';
+          'Beat and section map updated.';
     } else if (track.modelUsed) {
       hint.textContent = `Mapped with ${track.modelUsed}`;
     } else {
-      hint.textContent = 'Re-runs Gemini section mapping while audio plays.';
+      hint.textContent =
+          'Re-runs BeatThis beat tracking and Gemini mapping while audio plays.';
     }
   }
 

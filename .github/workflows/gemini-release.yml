@@ -116,6 +116,12 @@ jobs:
     runs-on: ubuntu-22.04
 
     steps:
+      - name: Checkout repository (for tag release notes)
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
       - name: Download all release archives
         uses: actions/download-artifact@v8
         with:
@@ -126,6 +132,28 @@ jobs:
         working-directory: release-assets
         run: sha256sum * > SHA256SUMS.txt
 
+      - name: Build release description from tag notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG_NAME="${GITHUB_REF_NAME}"
+          TAG_TYPE="$(git cat-file -t "refs/tags/${TAG_NAME}" 2>/dev/null || echo "commit")"
+          if [ "${TAG_TYPE}" = "tag" ]; then
+            NOTES="$(git tag -l --format='%(contents)' "${TAG_NAME}")"
+          else
+            NOTES="$(git log -1 --format='%B' "${TAG_NAME}")"
+          fi
+          {
+            if [ -n "${NOTES//[[:space:]]/}" ]; then
+              printf '%s\n\n---\n\n' "${NOTES}"
+            fi
+            cat <<EOF
+          Self-contained native archives for **Remixatron V4** (\`remixatron-server\`), bundling the BeatThis ONNX models and ONNX Runtime library for macOS, Windows, and Linux.
+
+          See [GUIDE.md](https://github.com/drensin/Remixatron/blob/${TAG_NAME}/gemini-app/GUIDE.md) for quick-start instructions.
+          EOF
+          } > release-body.md
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -133,10 +161,7 @@ jobs:
           make_latest: true
           generate_release_notes: true
           name: Remixatron V4 (${{ github.ref_name }})
-          body: |
-            Self-contained native archives for **Remixatron V4** (`remixatron-server`), bundling the BeatThis ONNX models and ONNX Runtime library for macOS, Windows, and Linux.
-
-            See [GUIDE.md](https://github.com/drensin/Remixatron/blob/${{ github.ref_name }}/gemini-app/GUIDE.md) for quick-start instructions.
+          body_path: release-body.md
           files: |
             release-assets/*.tar.gz
             release-assets/*.zip

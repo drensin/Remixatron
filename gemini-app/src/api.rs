@@ -538,8 +538,8 @@ async fn handle_submit_library(
     )
 }
 
-/// `POST /api/tracks/:track_id/reanalyze` - queues a Gemini-only section
-/// re-analysis reusing the cached BeatThis beat/bar grid.
+/// `POST /api/tracks/:track_id/reanalyze` - queues a full BeatThis beat-grid
+/// and Gemini section re-analysis for a cached track.
 async fn handle_reanalyze_track(
     State(state): State<Arc<AppState>>,
     AxumPath(track_id): AxumPath<String>,

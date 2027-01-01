@@ -26,10 +26,13 @@ use crate::gemini::ResolvedSection;
 
 /// Current on-disk `analysis.json` schema version.
 ///
-/// Bumped to `3` when default section mapping upgraded from `gemini-4-neon-low`
-/// to `gemini-4-neon-medium` so previously cached songs automatically
-/// re-analyze with the stronger model on next load.
-pub const ANALYSIS_SCHEMA_VERSION: u32 = 3;
+/// Bumped to `4` after adding adaptive phantom double-beat suppression in
+/// `post_processor.rs` and run-level missing-beat / downbeat healing in
+/// `bars.rs` (alongside upgrading `POST /api/tracks/:track_id/reanalyze` to
+/// re-run local BeatThis before Gemini) so previously cached tracks
+/// automatically rebuild their beat and section maps on next load while
+/// preserving uploaded audio and Favorites.
+pub const ANALYSIS_SCHEMA_VERSION: u32 = 4;
 
 /// Current on-disk `shader.json` schema version for custom per-song WebGL2
 /// fragment shaders (`AI Visual` background mode).

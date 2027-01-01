@@ -65,8 +65,10 @@ fn make_synthetic_wav_bytes(duration_sec: u32) -> Vec<u8> {
 }
 
 /// Constructs a fully wired hermetic Axum test router using mock BeatThis and
-/// mock Gemini backends.
-fn build_test_app(music_dir: Option<&Path>) -> (axum::Router, tempfile::TempDir) {
+/// mock Gemini backends, returning `(router, tmp_dir, cache)`.
+fn build_test_app_with_cache(
+    music_dir: Option<&Path>,
+) -> (axum::Router, tempfile::TempDir, Arc<CacheStore>) {
     let tmp = tempfile::tempdir().expect("create temp data dir");
     let cache = Arc::new(CacheStore::new(tmp.path().to_path_buf(), 1).expect("cache"));
 
@@ -139,7 +141,7 @@ fn build_test_app(music_dir: Option<&Path>) -> (axum::Router, tempfile::TempDir)
     ));
 
     let state = Arc::new(AppState {
-        cache,
+        cache: Arc::clone(&cache),
         jobs,
         library,
         tools: ToolVersions {
@@ -153,7 +155,15 @@ fn build_test_app(music_dir: Option<&Path>) -> (axum::Router, tempfile::TempDir)
         web_dir_override: None,
     });
 
-    (build_router(state), tmp)
+    let router = build_router(state);
+    (router, tmp, cache)
+}
+
+/// Convenience wrapper returning `(router, tmp_dir)` for tests that do not
+/// need direct `CacheStore` access.
+fn build_test_app(music_dir: Option<&Path>) -> (axum::Router, tempfile::TempDir) {
+    let (router, tmp, _cache) = build_test_app_with_cache(music_dir);
+    (router, tmp)
 }
 
 async fn read_json(resp: axum::response::Response) -> Value {
@@ -848,7 +858,7 @@ async fn url_sourced_tracks_never_persist_audio_and_reuse_analysis() {
 
 #[tokio::test]
 async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
-    let (app, tmp) = build_test_app(None);
+    let (app, tmp, cache) = build_test_app_with_cache(None);
 
     // 1. Upload and analyze a synthetic WAV so audio + analysis.json exist.
     let wav = make_synthetic_wav_bytes(16);
@@ -900,7 +910,8 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
     let track_id = track_id.expect("initial upload should finish");
 
     // 2. Favorite the track, then downgrade its on-disk analysis.json to an
-    // older schema version and stale model_used to simulate a v2 cache.
+    // older schema version with stale model_used and corrupted beats/bars to
+    // simulate an outdated cache entry.
     let fav_resp = app
         .clone()
         .oneshot(
@@ -931,8 +942,13 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
         .join("analysis.json");
     let mut old_doc: AnalysisDocument =
         serde_json::from_slice(&fs::read(&analysis_path).unwrap()).unwrap();
+    let expected_beat_count = old_doc.beats.len();
+    let expected_bar_count = old_doc.bars.len();
     old_doc.schema_version = ANALYSIS_SCHEMA_VERSION - 1;
     old_doc.model_used = "gemini-4-neon-low".to_string();
+    old_doc.beats = vec![0.5, 1.0];
+    old_doc.downbeats = vec![0.5];
+    old_doc.bars.clear();
     old_doc.sections.clear();
     fs::write(&analysis_path, serde_json::to_vec_pretty(&old_doc).unwrap()).unwrap();
 
@@ -952,8 +968,8 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
     assert_eq!(favs_json[0]["cached"], false);
     assert_eq!(favs_json[0]["needs_reanalysis"], true);
 
-    // 3. POST /api/tracks/:track_id/reanalyze re-runs Gemini against the saved
-    // bars, upgrades schema_version, and restores populated sections.
+    // 3. POST /api/tracks/:track_id/reanalyze re-runs BeatThis + Gemini,
+    // upgrades schema_version, and restores fresh beats, bars, and sections.
     let reanalyze_resp = app
         .clone()
         .oneshot(
@@ -1000,6 +1016,8 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
         serde_json::from_slice(&fs::read(&analysis_path).unwrap()).unwrap();
     assert_eq!(refreshed_doc.schema_version, ANALYSIS_SCHEMA_VERSION);
     assert_eq!(refreshed_doc.model_used, "mock-gemini");
+    assert_eq!(refreshed_doc.beats.len(), expected_beat_count);
+    assert_eq!(refreshed_doc.bars.len(), expected_bar_count);
     assert_eq!(refreshed_doc.sections.len(), 2);
 
     // Favorite now reports cached=true and needs_reanalysis=false.
@@ -1049,6 +1067,7 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
     )
     .unwrap();
     let conflict = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -1063,6 +1082,82 @@ async fn reanalyze_endpoint_upgrades_old_schema_and_handles_missing_audio() {
         .unwrap();
     assert_eq!(conflict.status(), StatusCode::CONFLICT);
     assert_eq!(read_json(conflict).await["code"], "AUDIO_UNAVAILABLE");
+
+    // 6. Active ephemeral URL track in tmp/ephemeral/ succeeds via job-scoped
+    // staging without persisting audio into permanent cache/.
+    let src_eph_wav = tmp.path().join("tmp").join("active_url_source.wav");
+    fs::write(&src_eph_wav, &wav).unwrap();
+    let mut active_eph_doc = eph_doc;
+    let active_eph_id = "d".repeat(64);
+    active_eph_doc.track_id = active_eph_id.clone();
+    active_eph_doc.schema_version = ANALYSIS_SCHEMA_VERSION - 1;
+    active_eph_doc.audio_ext = "wav".to_string();
+    active_eph_doc.beats = vec![0.5, 1.0];
+    active_eph_doc.downbeats = vec![0.5];
+    active_eph_doc.bars.clear();
+    active_eph_doc.sections.clear();
+    cache
+        .commit_track(
+            &active_eph_doc,
+            &src_eph_wav,
+            false,
+            None,
+            Some("https://www.youtube.com/watch?v=activeeph01"),
+        )
+        .await
+        .unwrap();
+    assert!(cache
+        .audio_path(&active_eph_id)
+        .unwrap()
+        .starts_with(cache.tmp_dir()));
+
+    let eph_re = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/tracks/{active_eph_id}/reanalyze"))
+                .header(HOST, "127.0.0.1:3030")
+                .header(ORIGIN, "http://127.0.0.1:3030")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(eph_re.status(), StatusCode::ACCEPTED);
+    let eph_job_id = read_json(eph_re).await["job_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut eph_ready = false;
+    for _ in 0..80 {
+        let poll = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/jobs/{eph_job_id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st = read_json(poll).await;
+        if st["status"] == "ready" {
+            eph_ready = true;
+            break;
+        }
+        assert_ne!(st["status"], "error", "ephemeral reanalyze failed: {st}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(eph_ready, "active ephemeral reanalyze should finish");
+    let active_eph_dir = tmp.path().join("cache").join(&active_eph_id);
+    assert!(!active_eph_dir.join("audio.wav").exists());
+    let upgraded_eph: AnalysisDocument =
+        serde_json::from_slice(&fs::read(active_eph_dir.join("analysis.json")).unwrap()).unwrap();
+    assert_eq!(upgraded_eph.schema_version, ANALYSIS_SCHEMA_VERSION);
+    assert_eq!(upgraded_eph.beats.len(), expected_beat_count);
+    assert_eq!(upgraded_eph.bars.len(), expected_bar_count);
 }
 
 #[test]

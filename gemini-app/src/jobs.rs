@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::audio::{
     decode_audio_for_analysis, fallback_title_artist_from_filename, probe_audio_tags, AudioError,
 };
-use crate::beat_tracker::bars::{build_downbeat_bar_table, unify_tempo_octave_flips};
+use crate::beat_tracker::bars::{build_downbeat_bar_table, condition_beat_grid};
 use crate::beat_tracker::BeatTrackerBackend;
 use crate::cache::{
     canonicalize_url, AnalysisDocument, CacheStore, ShaderDocument, ShaderVariant,
@@ -397,13 +397,14 @@ impl JobManager {
         Ok(TrackSubmitResult::Queued { job_id })
     }
 
-    /// Queues a Gemini-only section re-analysis for an already-analyzed track.
+    /// Queues a full BeatThis + Gemini re-analysis for an already-analyzed
+    /// track.
     ///
-    /// Reuses the cached BeatThis `beats`, `downbeats`, and `bars` table from
-    /// `analysis.json` so re-mapping skips audio decoding and ONNX beat
-    /// tracking. For URL-sourced tracks whose short-lived ephemeral audio has
-    /// expired, accepts an optional validated `source_url` so the worker can
-    /// temporarily re-fetch audio for Gemini without storing it in `cache/`.
+    /// Re-decodes audio, re-runs BeatThis ONNX and `condition_beat_grid` to
+    /// produce a fresh beat/bar grid, then re-maps sections with Gemini. For
+    /// URL-sourced tracks whose short-lived ephemeral audio has expired,
+    /// accepts an optional validated `source_url` so the worker can temporarily
+    /// re-fetch audio without storing it in `cache/`.
     pub async fn submit_reanalyze(
         self: &Arc<Self>,
         track_id: String,
@@ -422,16 +423,6 @@ impl JobManager {
                 },
             )
         })?;
-
-        if existing_doc.bars.is_empty() {
-            return Err((
-                axum::http::StatusCode::UNPROCESSABLE_ENTITY,
-                ApiErrorBody {
-                    code: "INVALID_ANALYSIS".to_string(),
-                    message: "Saved beat grid is empty; please reload the track.".to_string(),
-                },
-            ));
-        }
 
         // Verify audio is reachable now (either local cache or active ephemeral
         // download) or can be re-fetched transiently from source_url.
@@ -458,7 +449,8 @@ impl JobManager {
             }
             let job_id = Uuid::new_v4().to_string();
             let cancel = self.root_cancel.child_token();
-            let mut state = initial_job_state(&job_id, "Queued to re-map sections with Gemini...");
+            let mut state =
+                initial_job_state(&job_id, "Queued to re-analyze beats and sections...");
             let art_url = existing_doc
                 .has_art
                 .then(|| format!("/api/tracks/{track_id}/art"));
@@ -831,8 +823,10 @@ impl JobManager {
 
     /// Background worker for `POST /api/tracks/:track_id/reanalyze`.
     ///
-    /// Runs only Gemini section mapping against the existing cached BeatThis
-    /// bar grid and atomically replaces `analysis.json` on completion.
+    /// Re-decodes the track's audio, re-runs BeatThis ONNX and
+    /// `condition_beat_grid` to build a fresh beat/bar grid, runs Gemini
+    /// section mapping against the updated bar table, and atomically replaces
+    /// `analysis.json` on completion.
     async fn run_reanalyze_job(
         self: Arc<Self>,
         job_id: String,
@@ -851,19 +845,55 @@ impl JobManager {
             return;
         }
 
+        // Relax duration ceiling for already-cached tracks so a previously
+        // accepted long track is never rejected on re-analysis if the server's
+        // `--max-duration-sec` flag was lowered later.
+        let max_dur_sec = self
+            .config
+            .max_duration_sec
+            .max(existing_doc.duration_sec.ceil().max(0.0) as u64 + 5);
+
         // Prefer already-available local or ephemeral audio; only re-download
         // into a temporary staging dir when a URL track's ephemeral file has
-        // expired after its 2-minute TTL.
-        let (listen_path, listen_ext) = match self.cache.audio_path(&track_id) {
-            Ok(path) => {
-                let ext = path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .map(|s| s.to_ascii_lowercase())
-                    .unwrap_or_else(|| existing_doc.audio_ext.clone());
-                (path, ext)
+        // expired after its 2-minute TTL. If the resolved audio lives inside
+        // the ephemeral tmp dir, copy/hardlink it into a job-scoped staging
+        // TempDir first so the background 120s TTL sweeper cannot unlink it
+        // while BeatThis and Gemini are reading it; if the sweeper already
+        // unlinked it in that narrow window, fall through cleanly to URL
+        // re-download when `source_url` is available.
+        let mut resolved_audio: Option<(PathBuf, String)> = None;
+        if let Ok(path) = self.cache.audio_path(&track_id) {
+            let ext = path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| existing_doc.audio_ext.clone());
+            if path.starts_with(self.cache.tmp_dir()) {
+                let staging = match tempfile::tempdir_in(self.cache.tmp_dir()) {
+                    Ok(d) => Arc::new(d),
+                    Err(e) => {
+                        self.mark_error(&job_id, "INTERNAL_ERROR", format!("Temp dir failed: {e}"))
+                            .await;
+                        return;
+                    }
+                };
+                let staged_path = staging.path().join(format!("reanalyze.{ext}"));
+                let staged_ok = match tokio::fs::hard_link(&path, &staged_path).await {
+                    Ok(()) => true,
+                    Err(_) => tokio::fs::copy(&path, &staged_path).await.is_ok(),
+                };
+                if staged_ok {
+                    self.attach_staging(&job_id, Arc::clone(&staging)).await;
+                    resolved_audio = Some((staged_path, ext));
+                }
+            } else {
+                resolved_audio = Some((path, ext));
             }
-            Err(_) => {
+        }
+
+        let (listen_path, listen_ext) = match resolved_audio {
+            Some(pair) => pair,
+            None => {
                 let Some(raw_url) = source_url else {
                     self.mark_error(
                         &job_id,
@@ -887,15 +917,15 @@ impl JobManager {
                 self.update_progress(
                     &job_id,
                     "downloading",
-                    "Fetching fresh audio for Gemini...",
-                    0.25,
+                    "Fetching fresh audio for re-analysis...",
+                    0.18,
                 )
                 .await;
 
                 let dl_path = match download_audio_only(
                     &raw_url,
                     staging.path(),
-                    self.config.max_duration_sec,
+                    max_dur_sec,
                     self.config.ytdlp_cookies.as_ref(),
                     &cancel,
                 )
@@ -921,11 +951,118 @@ impl JobManager {
             return;
         }
 
+        // Step 1: Decode audio to 22,050 Hz mono PCM for fresh BeatThis
+        // tracking.
+        self.update_progress(&job_id, "decoding", "Decoding audio...", 0.30)
+            .await;
+
+        let decode_path = listen_path.clone();
+        let decode_ext = listen_ext.clone();
+        let max_dur = max_dur_sec as f64;
+        let decoded = match tokio::task::spawn_blocking(move || {
+            decode_audio_for_analysis(&decode_path, Some(decode_ext.as_str()), max_dur)
+        })
+        .await
+        {
+            Ok(Ok(d)) => d,
+            Ok(Err(AudioError::TooShort { duration_sec })) => {
+                self.mark_error(
+                    &job_id,
+                    "AUDIO_TOO_SHORT",
+                    format!("Audio is too short ({duration_sec:.1}s; minimum is 10s)."),
+                )
+                .await;
+                return;
+            }
+            Ok(Err(AudioError::TooLong {
+                duration_sec,
+                max_duration_sec,
+            })) => {
+                self.mark_error(
+                    &job_id,
+                    "AUDIO_TOO_LONG",
+                    format!(
+                        "Audio is too long ({duration_sec:.0}s; maximum is {max_duration_sec:.0}s)."
+                    ),
+                )
+                .await;
+                return;
+            }
+            Ok(Err(AudioError::Decode(err))) => {
+                self.mark_error(&job_id, "UNSUPPORTED_AUDIO", err.to_string())
+                    .await;
+                return;
+            }
+            Err(err) => {
+                self.mark_error(&job_id, "INTERNAL_ERROR", format!("Decode panicked: {err}"))
+                    .await;
+                return;
+            }
+        };
+
+        if cancel.is_cancelled() {
+            self.mark_cancelled(&job_id).await;
+            return;
+        }
+
+        // Step 2: Re-run BeatThis ONNX and condition the beat/bar grid.
+        self.update_progress(
+            &job_id,
+            "beat_tracking",
+            "Re-tracking beats with BeatThis...",
+            0.48,
+        )
+        .await;
+
+        let tracker = self.beat_tracker.clone();
+        let signal = decoded.signal_22k;
+        let duration_sec = decoded.duration_sec;
+        let bt_out =
+            match tokio::task::spawn_blocking(move || tracker.track_beats(&signal, duration_sec))
+                .await
+            {
+                Ok(Ok(res)) => res,
+                Ok(Err(err)) => {
+                    self.mark_error(&job_id, "BEAT_TRACKING_FAILED", err.to_string())
+                        .await;
+                    return;
+                }
+                Err(err) => {
+                    self.mark_error(
+                        &job_id,
+                        "INTERNAL_ERROR",
+                        format!("BeatThis panicked: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+        if cancel.is_cancelled() {
+            self.mark_cancelled(&job_id).await;
+            return;
+        }
+
+        let (conditioned_beats, conditioned_raw_downbeats) =
+            condition_beat_grid(&bt_out.beats, &bt_out.downbeats);
+        let (cleaned_downbeats, bars) =
+            build_downbeat_bar_table(&conditioned_beats, &conditioned_raw_downbeats, duration_sec);
+        if bars.is_empty() {
+            self.mark_error(
+                &job_id,
+                "BEAT_TRACKING_FAILED",
+                "Could not build musical bar grid from audio.".to_string(),
+            )
+            .await;
+            return;
+        }
+
+        // Step 3: Re-map song structure with Gemini against the refreshed bars.
         self.update_progress(
             &job_id,
             "mapping_sections",
             "Re-mapping song structure with Gemini...",
-            0.55,
+            0.72,
         )
         .await;
 
@@ -935,8 +1072,8 @@ impl JobManager {
             .map_sections(
                 &listen_path,
                 &listen_ext,
-                &existing_doc.bars,
-                existing_doc.duration_sec,
+                &bars,
+                duration_sec,
                 &tmp_root,
                 &cancel,
             )
@@ -956,8 +1093,12 @@ impl JobManager {
 
         let updated_doc = AnalysisDocument {
             schema_version: ANALYSIS_SCHEMA_VERSION,
+            duration_sec,
             backend: gem_res.backend_name,
             model_used: gem_res.model_used,
+            beats: conditioned_beats,
+            downbeats: cleaned_downbeats,
+            bars,
             sections: gem_res.sections,
             ..existing_doc
         };
@@ -1266,8 +1407,9 @@ impl JobManager {
 
     /// Shared core analysis pipeline: decodes audio to 22,050 Hz mono PCM,
     /// transcodes browser-incompatible formats if needed, runs BeatThis ONNX,
-    /// unifies any 2x/0.5x tempo octave flips, maps sections with Gemini, and
-    /// commits results to `CacheStore`.
+    /// conditions the beat/bar grid (unifying 2x/0.5x tempo octave flips and
+    /// healing missing-beat dropouts), maps sections with Gemini, and commits
+    /// results to `CacheStore`.
     #[allow(clippy::too_many_arguments)]
     async fn analyze_and_commit(
         &self,
@@ -1439,10 +1581,10 @@ impl JobManager {
             return;
         }
 
-        let (unified_beats, unified_raw_downbeats) =
-            unify_tempo_octave_flips(&bt_out.beats, &bt_out.downbeats);
+        let (conditioned_beats, conditioned_raw_downbeats) =
+            condition_beat_grid(&bt_out.beats, &bt_out.downbeats);
         let (cleaned_downbeats, bars) =
-            build_downbeat_bar_table(&unified_beats, &unified_raw_downbeats, duration_sec);
+            build_downbeat_bar_table(&conditioned_beats, &conditioned_raw_downbeats, duration_sec);
         if bars.is_empty() {
             self.mark_error(
                 job_id,
@@ -1498,7 +1640,7 @@ impl JobManager {
             ephemeral_audio: source_url.is_some(),
             backend: gem_res.backend_name,
             model_used: gem_res.model_used,
-            beats: unified_beats,
+            beats: conditioned_beats,
             downbeats: cleaned_downbeats,
             bars,
             sections: gem_res.sections,

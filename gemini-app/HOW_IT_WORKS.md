@@ -37,8 +37,8 @@ Every server module lives under `src/`, and every browser file lives under `web/
 | `src/beat_tracker/mod.rs` | Discovers ONNX model files and the ONNX Runtime shared library, initializes warm sessions, and wraps inference behind a mockable enum for tests. |
 | `src/beat_tracker/mel.rs` | Runs `MelSpectrogram_Ultimate.onnx` to convert 22,050 Hz mono PCM into a 128-bin log-mel spectrogram at 50 frames per second. |
 | `src/beat_tracker/inference.rs` | Runs `BeatThis_small0.onnx` in overlapping 30-second chunks to produce per-frame beat and downbeat logits. |
-| `src/beat_tracker/post_processor.rs` | Picks discrete peaks from BeatThis logits and aligns every downbeat to its nearest beat timestamp. |
-| `src/beat_tracker/bars.rs` | Unifies mid-song 2x/0.5x tempo octave flips, removes Beat-3 half-bar artifacts with a 4-state Viterbi DP, and formats the bar table for Gemini. |
+| `src/beat_tracker/post_processor.rs` | Picks discrete peaks from BeatThis logits, suppresses phantom double-beat ripples via adaptive logit-sorted NMS, and aligns every downbeat to its nearest surviving beat timestamp. |
+| `src/beat_tracker/bars.rs` | Unifies mid-song 2x/0.5x tempo octave flips, heals isolated missing beats and short steady half-time dropout runs (with on-phase downbeat restoration), removes Beat-3 half-bar artifacts with a 4-state Viterbi DP, and formats the bar table for Gemini. |
 | `src/gemini/mod.rs` | Owns the Backing-Bed prompt, both JSON schemas, listening audio preparation, retry handling, bar-index-to-second resolution, and per-song custom shader dispatch. |
 | `src/gemini/shader.rs` | Builds custom WebGL2 GLSL ES 3.00 shader prompts from cached `analysis.json`, defines both shader JSON schemas, and enforces the tokenized static GLSL validator and GPU loop/array safety caps. |
 | `src/gemini/agy.rs` | Generic structured-JSON runner for the local headless `agy` CLI (`gemini-4-neon-medium`), using `--file` for section mapping and `--sandbox` (no workspace directory) for text-only shader generation. |
@@ -89,11 +89,11 @@ Next, `src/beat_tracker/inference.rs` feeds that spectrogram into `BeatThis_smal
 
 The output is two flat arrays of length `T`: `beat_logits` and `downbeat_logits`. Positive values mean the network thinks a beat (or Bar Beat 1) occurred on that 20 ms frame.
 
-### Peak picking
+### Peak picking and phantom double-beat suppression
 
-`src/beat_tracker/post_processor.rs` turns continuous frame logits into discrete timestamps in seconds. A frame `i` is kept as a peak if its logit is strictly greater than `0.0` and at least as large as every neighbor in the 7-frame window `[i - 3, i + 3]` (`+/- 60 ms`).
+`src/beat_tracker/post_processor.rs` turns continuous frame logits into discrete timestamps in seconds. A frame `i` is kept as a raw peak if its logit is strictly greater than `0.0` and at least as large as every neighbor in the 7-frame window `[i - 3, i + 3]` (`+/- 60 ms`), with adjacent plateaus merged via `deduplicate_peaks(..., 1)`.
 
-When a strong drum hit produces two equal-height adjacent frames, `deduplicate_peaks` merges adjacent indices within width `1` using a running mean. Each surviving frame index is divided by `50.0` and rounded to 4 decimal places. Finally, every downbeat timestamp is snapped to its nearest beat timestamp so downbeats are always a strict subset of beats.
+On dense percussion or syncopated transients, a weak marginal ripple (`logit ~ +0.06..+0.15`) sitting 80 to 180 ms ahead of a real beat (`logit ~ +3.5..+4.8`) can still survive the 7-frame window. Before downbeats are snapped, `suppress_phantom_beats` computes an asymmetric local refractory radius for each peak in exact integer 50-FPS frames (`max(7, round(0.45 * min(left_med, right_med)))`, taking the faster side over up to 8 valid rhythmic intervals in `[7, 75]` frames so silences and slow-to-fast tempo changes never drop real beats), then runs logit-sorted greedy non-maximum suppression. Each surviving frame index is divided by `50.0` and rounded to 4 decimal places. Finally, every downbeat timestamp is snapped to its nearest surviving beat timestamp so downbeats are always a strict subset of beats and any downbeat pulled toward a dropped phantom snaps cleanly onto the true beat.
 
 ### Fixing mid-song tempo octave flips
 
@@ -107,6 +107,16 @@ If left untouched, those two halves have a 2:1 tempo ratio. Gemini's bar numbers
 2. It checks whether a fast regime (`>= 150 BPM`) and a natural regime (`65..135 BPM`) each cover at least 15% of the track and have a median interval ratio between `1.92` and `2.08`. Songs without a clear 2:1 split pass through untouched.
 3. For every contiguous fast run of at least 8 beats, it thins the beats 2:1 (keeping every second beat), choosing even or odd parity to preserve the most raw downbeats.
 4. It measures the slow region's dominant 4/4 downbeat phase (`beat_index % 4`) and thins fast-run downbeats 2:1 using whichever parity matches that slow phase. The entire song now shares one steady BPM and one consistent bar grid.
+
+### Healing isolated dropped beats and short half-time runs
+
+`src/beat_tracker/bars.rs::condition_beat_grid` runs `heal_missing_octave_beats` right after `unify_tempo_octave_flips` to repair tracks where BeatThis drops individual beats (for example, a cappella passages dropping 1 beat per bar) or dips into a brief half-time run covering less than the 15% duration floor.
+
+On tracks whose valid intervals (`0.18..1.50 s`) sit solidly on the octave grid (`>= 50%` within `+/- 20%` of the dominant pulse `dom_dt` and `>= 80%` on `1x` or `2x`), maximal contiguous runs of `~2.0x` gaps (`<= 2.20 s`) are healed all-or-nothing:
+
+- **Interior runs (`1..=16` gaps, bracketed by steady beats on both sides) -** Inserts exact 4-decimal midpoints for every gap in the run. Isolated gaps sitting right on the end of an already-complete bar are skipped so bar-end fermatas do not become 5-beat bars, and `3x+` multi-beat pauses are never filled.
+- **Trailing half-time endings (`3..=12` gaps reaching the track end) -** Heals only when immediately adjacent to the steady groove, tightly locked within `[1.80, 2.20] * ref_dt`, with coefficient of variation `< 0.05` and no slowing trend (blocking ritardandos and isolated ending pauses).
+- **Explicit on-phase downbeat restoration -** Whenever the track has a clean `4/4` or `3/4` meter and a healed span between raw downbeats becomes a contiguous multiple of that bar length (with no intervening silence or `3x+` gap), any missed on-phase Beat 1 inside the span (or trailing healed run) is restored directly before bar-table construction.
 
 ### Cleaning spurious Beat-3 downbeats with Viterbi DP
 
@@ -126,13 +136,13 @@ When the guard passes, the song is split into contiguous non-silence segments wh
 
 Look at how those numbers behave with a concrete example. Suppose a drummer hits a loud snare on Beat 3 for 3 bars in a row. Staying on the true Beat-1 phase pays `3 x (1.0 + 0.65) = 4.95`, which is much cheaper than paying `8.0` to switch phase (and `8.0` to switch back). By contrast, if the song inserts a real 2/4 turnaround bar and stays on the new phase for 6+ bars, switching once (`8.0`) beats paying `6 x 1.65 = 9.9` forever. After backtracking the lowest-cost phase path, any missing on-phase Beat 1 bracketed within 4 beats of a raw downbeat in the same segment is healed back in.
 
-Finally, `build_downbeat_bar_table` turns the cleaned downbeats into a compact bar timeline that looks like this:
+Finally, `build_downbeat_bar_table` turns the cleaned downbeats into a compact bar timeline (8 space-separated bars per line) that looks like this:
 
 ```text
-B0=0.42s (92bpm) | B1=3.04s | B2=5.65s | B3=8.26s | B4=10.87s
+B0=0.42s(92bpm) B1=3.04s B2=5.65s B3=8.26s B4=10.87s B5=13.48s B6=16.09s B7=18.70s
 ```
 
-Bars whose beat count is not 4 get tagged (for example `(2b)`), and local tempo changes get tagged whenever BPM shifts by more than 8%.
+Bars whose beat count is not 4 get tagged (for example `(2b)`), and local tempo changes get tagged every 8th bar or whenever BPM shifts by more than 12%.
 
 ## Semantic section mapping with Gemini
 
@@ -154,7 +164,7 @@ The prompt (`build_backing_bed_prompt`) embeds the BeatThis bar table and gives 
 
 `src/gemini/agy.rs` runs the local `agy` CLI with `--model gemini-4-neon-medium` and a strict lowercase JSON Schema (`--json-schema`), passing the listening audio via `--file`. When running with the `GEMINI_API_KEY` fallback, `src/gemini/rest.rs` posts inline base64 audio to the Gemini `v1beta` `generateContent` endpoint using `gemini-4-neon`, `thinkingLevel: medium`, and an uppercase OpenAPI `responseSchema`.
 
-Whichever backend runs, `validate_and_resolve_sections` verifies that bar indices are valid integers within `0..=bars.len()`, sorts sections, resolves `startBar` and `endBar` into exact seconds from the BeatThis bar table, and retries once automatically if the model returns malformed JSON or invalid ranges. The resulting `analysis.json` (schema version `3`) holds beats, downbeats, bars, and resolved sections. Users can also trigger a Gemini-only refresh on any playing track via `POST /api/tracks/:track_id/reanalyze`, which reuses the cached BeatThis bar grid and hot-swaps the new sections live without interrupting audio playback.
+Whichever backend runs, `validate_and_resolve_sections` verifies that bar indices are valid integers within `0..=bars.len()`, sorts sections, resolves `startBar` and `endBar` into exact seconds from the BeatThis bar table, and retries once automatically if the model returns malformed JSON or invalid ranges. The resulting `analysis.json` (schema version `4`) holds beats, downbeats, bars, and resolved sections. Users can also trigger a full BeatThis + Gemini refresh on any playing track via `POST /api/tracks/:track_id/reanalyze`, which re-tracks beats, re-maps sections, and hot-swaps the updated beat and section map live without interrupting audio playback.
 
 ## Browser-side acoustic analysis and boundary snapping
 
